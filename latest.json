@@ -1,6 +1,6 @@
 {
   "version": "8.3.1",
-  "url": "https://api.github.com/repos/cheshi888/lx06-updates/releases/assets/951322790",
+  "url": "https://github.com/cheshi888/lx06-updates/releases/download/v8.3.1/lx06_hotupdate_8.3.1.tar.gz",
   "md5": "2c14cdf0396100921525e573ade1dce3",
-  "notes": "系统更新一键 OTA：GitHub 私有仓 Releases 拉取补丁（检查/下载/MD5/应用/回滚），Web 可填 token"
+  "notes": "系统更新一键 OTA：GitHub Releases 拉取补丁（检查/下载/MD5/应用/回滚）"
 }
