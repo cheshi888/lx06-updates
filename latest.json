@@ -1,6 +1,6 @@
 {
-  "version": "8.3.2",
-  "url": "https://github.com/cheshi888/lx06-updates/releases/download/v8.3.2/lx06_hotupdate_8.3.2.tar.gz",
-  "md5": "44d21a8fe2bc95b3f3bab7d0d4878a58",
-  "notes": "OTA 下载改 curl 优先（wget 拉 GitHub 易超时）"
+  "version": "8.3.3",
+  "url": "https://github.com/cheshi888/lx06-updates/releases/download/v8.3.3/lx06_hotupdate_8.3.3.tar.gz",
+  "md5": "5d66e406370c1881c0f69fef445fda15",
+  "notes": "OTA 拉取重试+jsDelivr/gh-proxy 镜像兜底"
 }

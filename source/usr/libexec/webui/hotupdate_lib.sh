@@ -966,7 +966,7 @@ hu_boot_apply() {
 }
 
 # --- check / download -------------------------------------------------------
-_hu_fetch() { # <url> <dest>
+_hu_fetch_once() { # <url> <dest>
   case "$1" in
     file://*) cp -a "${1#file://}" "$2" 2>/dev/null ;;
     http://*|https://*)
@@ -978,11 +978,11 @@ _hu_fetch() { # <url> <dest>
         # private repo: token via curl config file (not argv/ps), 600
         _hu_cfg="$HU_DATA/.curlrc.$$"
         ( umask 077; printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/octet-stream"\n' "$_hu_tok" > "$_hu_cfg" ) 2>/dev/null
-        curl -sL -K "$_hu_cfg" --proto =https --proto-redir =https -m 120 -o "$2.tmp.$$" "$1" 2>/dev/null
+        curl -sL -K "$_hu_cfg" --proto =https --proto-redir =https --connect-timeout 10 -m 60 -o "$2.tmp.$$" "$1" 2>/dev/null
         _hu_rc=$?; rm -f "$_hu_cfg" 2>/dev/null
         [ "$_hu_rc" = "0" ] && mv -f "$2.tmp.$$" "$2" 2>/dev/null
         else
-          curl -sL --proto =http,https --proto-redir =http,https -m 120 -o "$2.tmp.$$" "$1" 2>/dev/null \
+          curl -sL --proto =http,https --proto-redir =http,https --connect-timeout 10 -m 60 -o "$2.tmp.$$" "$1" 2>/dev/null \
             && mv -f "$2.tmp.$$" "$2" 2>/dev/null
         fi
       elif command -v wget >/dev/null 2>&1; then
@@ -1009,6 +1009,29 @@ hu_config_set() {
 
 _hu_json_field() { # <file> <key>
   sed -n "s/.*\"$2\"[ \t]*:[ \t]*\"\([^\"]*\)\".*/\1/p" "$1" 2>/dev/null | head -1
+}
+
+_hu_fetch() { # <url> <dest>: retry x3; raw.githubusercontent falls back to jsDelivr mirror
+  _hu_try=1
+  while [ "$_hu_try" -le 3 ]; do
+    _hu_fetch_once "$1" "$2" && return 0
+    _hu_try=$((_hu_try + 1)); sleep 2
+  done
+  case "$1" in
+    https://raw.githubusercontent.com/*/*/*/*)
+      _hu_rest=${1#https://raw.githubusercontent.com/}
+      _hu_owner=${_hu_rest%%/*}; _hu_rest=${_hu_rest#*/}
+      _hu_repo=${_hu_rest%%/*}; _hu_rest=${_hu_rest#*/}
+      _hu_branch=${_hu_rest%%/*}; _hu_path=${_hu_rest#*/}
+      hu_log "raw fetch failed, trying jsDelivr mirror"
+      _hu_fetch_once "https://cdn.jsdelivr.net/gh/$_hu_owner/$_hu_repo@$_hu_branch/$_hu_path" "$2" && return 0
+      ;;
+    https://github.com/*/releases/download/*)
+      hu_log "release download failed, trying gh-proxy mirror"
+      _hu_fetch_once "https://gh-proxy.org/$1" "$2" && return 0
+      ;;
+  esac
+  return 1
 }
 
 # hu_check_update [check_url] -> JSON; sets HU_LATEST_* for callers in-process
