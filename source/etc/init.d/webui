@@ -1,0 +1,46 @@
+#!/bin/sh /etc/rc.common
+# LX06 v6 Web Console service (busybox httpd on port 80)
+# CGI API token auth in /usr/libexec/webui/auth.sh
+# First boot: random password -> /data/webui/first_password.txt (600) + TTS.
+# Recovery: shell rm /data/webui/password.hash then reboot.
+START=97
+USE_PROCD=1
+PIDFILE=/var/run/webui.pid
+start_service() {
+  # hu_remount: stock S11 hotupdate lib may not whitelist newer overlay
+  # paths (e.g. usr/share/ir/ir_db.tsv.gz added 6.8.4); by S97 the
+  # overlay lib is mounted, so remount once if anything was skipped.
+  if { [ -f /data/hotupdate/overlay/usr/share/ir/ir_db.tsv ] && ! grep -q ' /usr/share/ir/ir_db.tsv ' /proc/mounts 2>/dev/null; } || { [ -f /data/hotupdate/overlay/usr/share/ir/ir_db.tsv.gz ] && ! grep -q ' /usr/share/ir/ir_db.tsv.gz ' /proc/mounts 2>/dev/null; }; then
+    sh /usr/libexec/webui/hotupdate_lib.sh mount >/dev/null 2>&1
+  fi
+  if [ -f /usr/libexec/webui/auth.sh ]; then
+    . /usr/libexec/webui/auth.sh
+    auth_ensure
+    if [ "${AUTH_FIRST_GENERATED:-0}" = "1" ]; then
+      ( sleep 8; auth_speak_first ) </dev/null >/dev/null 2>&1 &
+    fi
+  fi
+  procd_open_instance webui
+  procd_set_param command /usr/libexec/webui/busybox httpd -p 80 -h /usr/share/webui
+  procd_set_param respawn 3600 5 10
+  procd_set_param pidfile ${PIDFILE}
+  procd_set_param stdout 0
+  procd_set_param stderr 0
+  procd_close_instance
+  # 7.2.3 multi-service autostart (default all OFF = no-op):
+  # squeezelite via features3, mpd/snapserver via Web-generated
+  # runner state in /data/webui/services/*.conf enabled=1.
+  # dlna autostarts via dlnainit + dlnaswitch.cfg itself.
+  (
+    sleep 12
+    if grep -q '^enabled=1$' /data/webui/features3/squeeze.conf 2>/dev/null; then
+      sh -c '. /usr/libexec/webui/features3_lib.sh; features3_action squeeze start' >/dev/null 2>&1
+    fi
+    for _svc in mpd snapserver; do
+      if grep -q '^enabled=1$' "/data/webui/services/$_svc.conf" 2>/dev/null \
+         && [ -x "/data/webui/services/run_$_svc.sh" ]; then
+        /bin/sh "/data/webui/services/run_$_svc.sh" </dev/null >/dev/null 2>&1 &
+      fi
+    done
+  ) </dev/null >/dev/null 2>&1 &
+}

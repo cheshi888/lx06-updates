@@ -1,0 +1,16 @@
+#!/bin/sh
+# LX06 v6: audio session hold — thin wrapper over audio_arbiter.
+# Called by shairport-sync run_this_before_play_begins (owner=hook)
+# and audio_hold_guard (owner=guard, via AUDIO_HOLD_OWNER env).
+# usage: audio_hold [ap|sc]
+# rc: 0 held, 2 busy (other source), 3 PCM wait timeout (held anyway)
+S="${1:-ap}"
+case "$S" in ap|sc) ;; *) S=ap ;; esac
+# btcast external-only: local speaker/voice stay free, no arbitration.
+# (audio_release still always decrements, so a mid-session route
+# switch cannot leak a ref taken while local/dual.)
+if [ "$(sed -n 's/^output=//p' /data/webui/btcast/btcast.conf 2>/dev/null | head -1)" = "external" ]; then
+  exit 0
+fi
+OWNER="${AUDIO_HOLD_OWNER:-hook}"
+exec /usr/bin/audio_arbiter acquire "$S" "$OWNER"

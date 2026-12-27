@@ -1,0 +1,346 @@
+#!/bin/sh
+# LX06 v6: stream audio bridge, data-driven PCM ownership.
+# usage: audio_bridge <fifo> <rate 44100|48000> <src ap|sc|squeeze|mpd>
+#
+# v5 bridge opened hw:0,2 at boot and held it forever (FIFO fd kept
+# open, aplay resident), so both bridges fought for one PCM and
+# voice/TTS/Bluetooth were blocked. v6:
+#   - blocks reading the FIRST chunk; only then acquires the arbiter
+#     and starts aplay (head chunk is replayed, nothing lost)
+#   - idle 8s (aplay byte counter not advancing) -> TERM aplay,
+#     release arbiter, drain residual FIFO bytes, back to waiting
+#   - SIGTERM (procd stop): TERM aplay first so it closes PCM
+#     cleanly, then exit. NEVER kill -9 a PCM holder (kernel zombie
+#     stream on AXG/4.9.61, hw:0,2 busy until reboot).
+#   - aplay instant-exit backoff 1/2/5s, no retry storm
+# Activity counter file /tmp/audio_bridge_<src>.count (bytes + epoch)
+# is what audio_hold_guard watches now (not snapclient wchar, which
+# also counts reconnect log writes).
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+FIFO="$1"; RATE="$2"; SRC="${3:-ap}"
+case "$RATE" in 44100|48000) ;; *) echo "bad rate" >&2; exit 2 ;; esac
+case "$SRC" in ap|sc|squeeze|mpd) ;; *) echo "bad src" >&2; exit 2 ;; esac
+[ -n "$FIFO" ] || exit 2
+
+HEAD="/tmp/audio_bridge_${SRC}.head"
+COUNT="/tmp/audio_bridge_${SRC}.count"
+PIDFILE="/tmp/audio_bridge_${SRC}.pid"
+BUSYFILE="/tmp/audio_bridge_${SRC}.busy"
+STREAM_ASOUND=/tmp/v5n_stream.asound
+IDLE_LIMIT=8
+
+echo $$ > "$PIDFILE" 2>/dev/null
+APLAY_PID=""
+DD_PID=""
+HELD=0
+
+# btcast route (local|external|dual), re-read EVERY session so a
+# WebUI output/delay/MAC switch takes effect on the next track
+# without restarting the bridge. Dual here is a real multi split
+# (local direct-hw + LADSPA delay compensation | bluealsa), matching
+# the WebUI default-PCM dual chain; external skips the arbiter so
+# local voice/TTS stay free.
+ROUTE=local
+btcast_read() {
+  ROUTE=local; BT_MAC=""; BT_DELAY=200
+  _bc=/data/webui/btcast/btcast.conf
+  [ -f "$_bc" ] || return 0
+  _out=$(sed -n 's/^output=//p' "$_bc" | head -1)
+  case "$_out" in external|dual) ;; *) return 0 ;; esac
+  _mac=$(sed -n 's/^mac=//p' "$_bc" | head -1)
+  case "$_mac" in
+    [0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]) ;;
+    *) return 0 ;;
+  esac
+  _d=$(sed -n 's/^delay_ms=//p' "$_bc" | head -1)
+  case "$_d" in ''|*[!0-9]*) _d=200 ;; esac
+  [ "$_d" -gt 500 ] && _d=500
+  ROUTE="$_out"; BT_MAC="$_mac"; BT_DELAY="$_d"
+}
+write_stream_asound() {
+  btcast_read
+  # per-source file: ap/sc bridges (and init scripts) must not race
+  # on one shared /tmp/v5n_stream.asound
+  STREAM_ASOUND="/tmp/v5n_stream_${SRC}.asound"
+  export ALSA_CONFIG_PATH="$STREAM_ASOUND"
+  _tmp="$STREAM_ASOUND.tmp.$$"
+  {
+    echo 'defaults.pcm.rate_converter "speexrate_medium"'
+    echo 'pcm.hwout { type hw; card 0; device 2; }'
+    echo 'pcm.plugout { type plug; slave.pcm "hwout"; }'
+    # ALSA_CONFIG_PATH replaces stock alsa.conf: softvol control
+    # card 0 opens ctl "hw:0" and ladspa slave may use plug: --
+    # without these aliases aplay dies "Invalid CTL hw:0" and
+    # AirPlay/Snapcast external+local bridge playback is silent
+    # (verified on device 2026-12-27).
+    cat <<'ALIAS'
+pcm.hw {
+ @args [ CARD DEV ]
+ @args.CARD { type integer }
+ @args.DEV { type integer; default 0 }
+ type hw; card $CARD; device $DEV;
+}
+ctl.hw {
+ @args [ CARD ]
+ @args.CARD { type integer }
+ type hw; card $CARD;
+}
+pcm.plug {
+ @args [ PCM ]
+ @args.PCM { type string }
+ type plug; slave.pcm $PCM;
+}
+ALIAS
+    if [ "$ROUTE" != "local" ]; then
+      cat <<EOF
+pcm.btcast_raw { type bluealsa; interface "hci0"; device "$BT_MAC"; profile "a2dp"; delay 0; }
+pcm.btcast_extvol {
+  type plug
+  slave {
+    pcm { type softvol; slave.pcm "btcast_raw";
+          control { name "btcastvol"; card 0; } min_dB -51.0; max_dB 0.0; }
+    channels 2; format S16_LE; rate 48000;
+  }
+}
+EOF
+    fi
+    if [ "$ROUTE" = "dual" ]; then
+      logger -t audio_bridge "$SRC: dual output unsupported (ALSA multi+bluealsa period mismatch), falling back to external" 2>/dev/null
+      ROUTE=external
+    fi
+    if [ "$ROUTE" = "dual-disabled" ]; then
+      _plugin=""
+      for _cand in /data/webui/btcast/lx06delay.so /usr/lib/ladspa/lx06delay.so; do
+        [ -f "$_cand" ] && { _plugin="$_cand"; break; }
+      done
+      if [ -n "$_plugin" ] && [ "$BT_DELAY" != "0" ]; then
+        cat <<EOF
+pcm.btcast_local_delay {
+  type ladspa; slave.pcm "plugout"; channels 2;
+  path "$(dirname "$_plugin")"
+  playback_plugins [{ label "lx06_delay"; input { controls [ $BT_DELAY ]; } }]
+}
+EOF
+        _local_slave=btcast_local_delay
+      else
+        _local_slave=plugout
+      fi
+      cat <<EOF
+pcm.btcast_local {
+  type plug
+  slave {
+    pcm { type softvol; slave.pcm "$_local_slave";
+          control { name "mysoftvol"; card 0; } min_dB -51.0; max_dB 0.0; }
+    channels 2; format S16_LE; rate 48000;
+  }
+}
+pcm.btcast_dual {
+  type multi
+  slaves { a { pcm "btcast_local"; channels 2; } b { pcm "btcast_extvol"; channels 2; } }
+  bindings { 0 { slave a; channel 0; } 1 { slave a; channel 1; }
+             2 { slave b; channel 0; } 3 { slave b; channel 1; } }
+}
+pcm.!default {
+  type plug
+  slave { pcm "btcast_dual"; channels 4; rate 48000; format S16_LE; }
+  ttable { 0.0 1; 1.1 1; 0.2 1; 1.3 1; }
+}
+EOF
+    elif [ "$ROUTE" = "external" ]; then
+      cat <<'EOF'
+pcm.!default {
+  type plug
+  slave { pcm "btcast_extvol"; channels 2; format S16_LE; rate 48000; }
+}
+EOF
+    else
+      cat <<'EOF'
+pcm.!default {
+  type plug
+  slave {
+    pcm { type softvol; slave.pcm "plugout";
+          control { name "mysoftvol"; card 0; } min_dB -51.0; max_dB 0.0; }
+    channels 2; format S16_LE; rate 48000;
+  }
+}
+EOF
+    fi
+    echo 'ctl.!default { type hw; card 0; }'
+  } > "$_tmp" 2>/dev/null || { rm -f "$_tmp" 2>/dev/null; return 1; }
+  mv -f "$_tmp" "$STREAM_ASOUND" 2>/dev/null
+}
+
+release_arbiter() {
+  if [ "$HELD" = "1" ]; then
+    /usr/bin/audio_arbiter release "$SRC" bridge >/dev/null 2>&1
+    HELD=0
+  fi
+}
+
+stop_aplay() {
+  # returns 1 if aplay is still alive after TERM+3s: caller must NOT
+  # release the arbiter or start a second aplay over the same PCM/BT
+  # device (old code cleared APLAY_PID and proceeded, stacking aplays
+  # that then EBUSY-loop). kill -9 would risk the zombie-stream bug.
+  if [ -n "$APLAY_PID" ] && [ -d "/proc/$APLAY_PID" ]; then
+    kill -TERM "$APLAY_PID" 2>/dev/null
+    _n=0
+    while [ -d "/proc/$APLAY_PID" ] && [ "$_n" -lt 30 ]; do
+      sleep 0.1 2>/dev/null || sleep 1
+      _n=$((_n + 1))
+    done
+    if [ -d "/proc/$APLAY_PID" ]; then
+      logger -t audio_bridge "$SRC: aplay $APLAY_PID ignoring TERM, waiting" 2>/dev/null
+      return 1
+    fi
+  fi
+  APLAY_PID=""
+  # reap pump subshells (cat/dd feeding aplay stdin)
+  for _p in $(jobs -p 2>/dev/null); do kill -TERM "$_p" 2>/dev/null; done
+  wait 2>/dev/null
+  return 0
+}
+
+on_term() {
+  trap '' TERM INT
+  [ -n "$DD_PID" ] && kill -TERM "$DD_PID" 2>/dev/null
+  stop_aplay
+  release_arbiter
+  rm -f "$PIDFILE" 2>/dev/null
+  exit 0
+}
+trap on_term TERM INT
+
+drain_fifo() {
+  # discard up to ~0.2s of residual PCM so next session starts clean
+  dd if="$FIFO" bs=65536 count=4 of=/dev/null 2>/dev/null &
+  _dp=$!
+  sleep 0.2 2>/dev/null || sleep 1
+  kill -TERM "$_dp" 2>/dev/null
+  wait "$_dp" 2>/dev/null
+}
+
+aplay_wchar() {
+  _w=$(sed -n 's/^wchar: //p' "/proc/$APLAY_PID/io" 2>/dev/null)
+  case "$_w" in ''|*[!0-9]*) _w=0 ;; esac
+  echo "$_w"
+}
+
+backoff=1
+
+while true; do
+  # wait for FIFO to exist (init creates it; service restart recreates)
+  while [ ! -p "$FIFO" ]; do sleep 0.5 2>/dev/null || sleep 1; done
+  exec 3<>"$FIFO" || { sleep 1; continue; }
+
+  # block for first chunk (session start); dd is killable by trap.
+  # Watchdog: if the FIFO path is deleted/recreated (service restart
+  # while this bridge kept running), dd waits on the deleted inode
+  # forever and cast audio never arrives. Poll the path inode and
+  # reopen when it changes.
+  rm -f "$HEAD" 2>/dev/null
+  _fifo_ino=$(ls -i "$FIFO" 2>/dev/null | awk '{print $1}')
+  dd if="$FIFO" bs=4096 count=1 of="$HEAD" 2>/dev/null &
+  DD_PID=$!
+  while [ -d "/proc/$DD_PID" ]; do
+    sleep 1
+    [ -d "/proc/$DD_PID" ] || break
+    _now_ino=$(ls -i "$FIFO" 2>/dev/null | awk '{print $1}')
+    if [ -n "$_now_ino" ] && [ "$_now_ino" != "$_fifo_ino" ]; then
+      logger -t audio_bridge "$SRC: FIFO recreated (ino $_fifo_ino -> $_now_ino), reopening" 2>/dev/null
+      kill -TERM "$DD_PID" 2>/dev/null
+      break
+    fi
+  done
+  wait "$DD_PID" 2>/dev/null
+  DD_PID=""
+  if [ ! -s "$HEAD" ]; then
+    exec 3>&-
+    sleep 0.3 2>/dev/null || sleep 1
+    continue
+  fi
+
+  # refresh btcast route for this session (next-track switching).
+  # A failed asound write must not silently play through the previous
+  # session's stale route/MAC.
+  if ! write_stream_asound; then
+    logger -t audio_bridge "$SRC: stream asound write failed, dropping session" 2>/dev/null
+    drain_fifo
+    exec 3>&-
+    sleep 1
+    continue
+  fi
+  # acquire speaker (first holder wins; busy -> wait for idle-out).
+  # external-only output does not touch the local PCM: no hold, so
+  # voice/TTS/local playback remain available.
+  # Silence head (squeezelite idle emits endless silence frames):
+  # never acquire/hold the speaker for pure silence.
+  if [ "$SRC" = "squeeze" ] || [ "$SRC" = "mpd" ]; then
+    if ! tr -d '\000' < "$HEAD" 2>/dev/null | grep -q .; then
+    drain_fifo
+    exec 3>&-
+      sleep 0.5 2>/dev/null || sleep 1
+      continue
+    fi
+  fi
+  _tries=0
+  [ "$ROUTE" = "external" ] && _tries=99
+  while [ "$ROUTE" != "external" ]; do
+    _acq_out=$(/usr/bin/audio_arbiter acquire "$SRC" bridge 2>/dev/null)
+    _rc=$?
+    if [ "$_rc" = "0" ] || [ "$_rc" = "3" ]; then
+      HELD=1; rm -f "$BUSYFILE" 2>/dev/null; break
+    fi
+    # busy: expose holder to Web card immediately (no fake playing)
+    printf '%s\nts=%s\n' "$_acq_out" "$(date +%s 2>/dev/null)" > "$BUSYFILE" 2>/dev/null
+    logger -t audio_bridge "$SRC: arbiter busy $_acq_out" 2>/dev/null
+    _tries=$((_tries + 1))
+    if [ "$_tries" -ge 20 ]; then
+      logger -t audio_bridge "$SRC: arbiter busy 10s, dropping session" 2>/dev/null
+      break
+    fi
+    sleep 0.5 2>/dev/null || sleep 1
+  done
+  if [ "$HELD" != "1" ] && [ "$ROUTE" != "external" ]; then
+    drain_fifo
+    exec 3>&-
+    continue
+  fi
+
+  # play: head chunk first, then live FIFO
+  _start=$(date +%s 2>/dev/null)
+  { cat "$HEAD" 2>/dev/null; cat <&3; } | aplay -q -D default -t raw -f S16_LE -r "$RATE" -c 2 2>/dev/null &
+  APLAY_PID=$!
+  _prev=$(aplay_wchar); _idle=0
+  while [ -d "/proc/$APLAY_PID" ]; do
+    sleep 1
+    [ -d "/proc/$APLAY_PID" ] || break
+    _w=$(aplay_wchar)
+    printf '%s %s\n' "$_w" "$(date +%s 2>/dev/null)" > "$COUNT" 2>/dev/null
+    if [ "$_w" -gt "$_prev" ]; then
+      _idle=0
+    else
+      _idle=$((_idle + 1))
+      [ "$_idle" -ge "$IDLE_LIMIT" ] && break
+    fi
+    _prev="$_w"
+  done
+
+  _dur=$(( $(date +%s 2>/dev/null) - ${_start:-0} ))
+  while ! stop_aplay; do sleep 1; done
+  release_arbiter
+  drain_fifo
+  exec 3>&-
+  rm -f "$HEAD" 2>/dev/null
+
+  # backoff only on instant failure; a real session resets it
+  if [ "$_dur" -lt 2 ]; then
+    sleep "$backoff"
+    backoff=$((backoff * 2)); [ "$backoff" -gt 5 ] && backoff=5
+  else
+    backoff=1
+  fi
+done

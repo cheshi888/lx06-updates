@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+
+#before wireless
+START=88
+STOP=30
+
+USE_PROCD=1
+
+PROG1=/usr/bin/bluealsa-aplay
+
+function bluealsa_start() {
+
+	procd_open_instance
+	# pcm.bluetooth (local softvol+dmixer), NOT default: with btcast
+	# external/dual, default is the A2DP-source route and phone audio
+	# would relay to the external speaker instead of staying local.
+	procd_set_param command "$PROG1" <mac> -i hci0 -d bluetooth --profile-a2dp --stereo-audio
+	procd_set_param respawn
+	procd_append_param respawn 3600
+	procd_append_param respawn 5
+	procd_append_param respawn 5
+	procd_close_instance
+}
+
+start_service() {
+	echo "bluealsa_start"
+	bluealsa_start
+}

@@ -1,0 +1,74 @@
+#!/bin/sh
+# LX06 v6: activity-based session hold for backends without play
+# hooks (snapclient). Watches the BRIDGE byte counter
+# (/tmp/audio_bridge_<src>.count, written by audio_bridge from
+# aplay's wchar) instead of snapclient wchar, which also counted
+# reconnect-log writes and could hold the voice engine forever
+# when the server was unreachable.
+#   counter advancing -> audio_hold (owner=guard)
+#   idle 8s           -> audio_release (owner=guard)
+# Pidfile lets the arbiter reconcile drop our ref if we die.
+# usage: audio_hold_guard [ap|sc]
+S="${1:-sc}"
+case "$S" in ap|sc) ;; *) S=sc ;; esac
+IDLE_LIMIT=8
+COUNT="/tmp/audio_bridge_${S}.count"
+echo $$ > "/tmp/audio_hold_guard_${S}.pid" 2>/dev/null
+trap 'AUDIO_HOLD_OWNER=guard /usr/bin/audio_release "$S" >/dev/null 2>&1; rm -f "/tmp/audio_hold_guard_${S}.pid"; exit 0' TERM INT
+idle=0
+prev=-1
+held=0
+first=1
+
+route_external() {
+  [ "$(sed -n 's/^output=//p' /data/webui/btcast/btcast.conf 2>/dev/null | head -1)" = "external" ]
+}
+
+while true; do
+  # btcast external-only: audio_hold is a no-op there, so treating its
+  # rc=0 as "held" (old code) meant a mid-session switch back to
+  # local/dual never acquired the arbiter from the guard side.
+  if route_external; then
+    if [ "$held" = 1 ]; then
+      AUDIO_HOLD_OWNER=guard /usr/bin/audio_release "$S" >/dev/null 2>&1
+      held=0
+    fi
+    prev=-1; first=1; idle=0
+    sleep 1
+    continue
+  fi
+  w=0
+  if [ -r "$COUNT" ]; then
+    w=$(awk '{print $1}' "$COUNT" 2>/dev/null)
+  fi
+  case "$w" in ''|*[!0-9]*) w=0 ;; esac
+  if [ "$first" = 1 ] || [ "$prev" -lt 0 ]; then
+    prev=$w
+    first=0
+    sleep 1
+    continue
+  fi
+  # counter reset (bridge restarted aplay) counts as activity
+  if [ "$w" -ne "$prev" ] && [ "$w" -gt 0 ]; then
+    idle=0
+    if [ "$held" != 1 ]; then
+      if AUDIO_HOLD_OWNER=guard /usr/bin/audio_hold "$S" >/dev/null 2>&1; then
+        held=1
+      else
+        # busy (other source) or PCM timeout: retry next second;
+        # rc=3 means held anyway, check arbiter state
+        if /usr/bin/audio_arbiter status 2>/dev/null | grep -q "^holder=$S"; then
+          held=1
+        fi
+      fi
+    fi
+  else
+    idle=$((idle + 1))
+    if [ "$held" = 1 ] && [ "$idle" -ge "$IDLE_LIMIT" ]; then
+      AUDIO_HOLD_OWNER=guard /usr/bin/audio_release "$S" >/dev/null 2>&1
+      held=0
+    fi
+  fi
+  prev=$w
+  sleep 1
+done

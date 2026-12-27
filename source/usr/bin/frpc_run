@@ -1,0 +1,92 @@
+#!/bin/sh
+# LX06 frpc wrapper -- THE single source of frpc supervision logic.
+# /etc/init.d/frpc (procd) runs exactly this file; there is no second
+# generated copy. Waits for default route + DNS + a sane clock before
+# starting frpc, retries with backoff if frpc exits.
+# Usage: frpc_run <frpc-binary> <frpc.toml>
+BIN="$1"; TOML="$2"
+[ -x "$BIN" ] && [ -f "$TOML" ] || { echo "frpc_run: bad args" >&2; exit 1; }
+
+HOST=$(sed -n 's/^[[:space:]]*serverAddr[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$TOML" | head -1)
+[ -z "$HOST" ] && HOST=$(sed -n "s/^[[:space:]]*serverAddr[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" "$TOML" | head -1)
+[ -z "$HOST" ] && HOST=$(sed -n 's/^[[:space:]]*server_addr[[:space:]]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "$TOML" | head -1)
+
+# Clock floor: firmware pack date (/etc/lx06_clock_floor). The RTC
+# resets to 2026-02-09 on power cycle; OIDC TLS then fails with
+# "certificate is not yet valid" and frpc exits. Anything before the
+# floor is unsynced. Fallback = v7.0 pack date (hot-update on a
+# pre-7.0 base has no floor file yet).
+CLOCK_FLOOR=$(cat /etc/lx06_clock_floor 2>/dev/null | tr -d ' \r\n')
+case "$CLOCK_FLOOR" in ''|*[!0-9]*) CLOCK_FLOOR=1798128000 ;; esac
+
+CHILD=""
+trap '[ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null; exit 0' TERM INT
+
+dns_ready() {
+  case "$HOST" in
+    "") return 0 ;;
+    *:*) return 0 ;;              # literal IPv6: no DNS needed
+    *[!0-9.]*) : ;;               # hostname: check below
+    *) return 0 ;;                # literal IPv4: no DNS needed
+  esac
+  timeout -t 5 nslookup "$HOST" >/dev/null 2>&1
+}
+
+_uptime() {
+  _up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  case "$_up" in ''|*[!0-9]*) _up=0 ;; esac
+  printf '%s' "$_up"
+}
+
+_LAST_NTP=0
+clock_ready() {
+  [ "$(date +%s 2>/dev/null || echo 0)" -ge "$CLOCK_FLOOR" ] && return 0
+  # Maintain owns clock sync; wrapper NTP is only a fallback and
+  # must not burn 15s of every wait_net iteration. At most 1/30s.
+  _cr_up=$(_uptime)
+  if [ $((_cr_up - _LAST_NTP)) -ge 30 ]; then
+    _LAST_NTP=$_cr_up
+    timeout -t 15 /usr/sbin/ntpd -n -q -p 223.5.5.5 -p 120.25.115.20 >/dev/null 2>&1
+  fi
+  [ "$(date +%s 2>/dev/null || echo 0)" -ge "$CLOCK_FLOOR" ]
+}
+
+wait_net() {
+  # Wait (max 120s per round, by monotonic uptime) for default
+  # route + DNS + clock. Longer waits only delay the tunnel: frpc
+  # has its own resolver and this wrapper retries the whole cycle
+  # if frpc exits, so starting anyway after 120s is strictly
+  # better than sitting in wait_net while maintain sees a
+  # "running" wrapper with no child. Iteration counting alone
+  # overran badly: each round could add nslookup 5s + ntpd 15s
+  # on top of the 5s sleep (24 rounds -> up to ~10min no child).
+  _w_start=$(_uptime); _w_first=1
+  while [ $(( $(_uptime) - _w_start )) -lt 120 ]; do
+    _route=0; ip route 2>/dev/null | grep -q '^default' && _route=1
+    if [ "$_route" = "1" ] && dns_ready && clock_ready; then
+      return 0
+    fi
+    [ "$_w_first" = "1" ] && echo "frpc_run: waiting route=$_route host=$HOST clock=$(date +%s 2>/dev/null) floor=$CLOCK_FLOOR" >&2
+    _w_first=0
+    sleep 5
+  done
+  echo "frpc_run: network/DNS/clock not ready after 120s, starting anyway" >&2
+  return 0
+}
+
+DELAY=5
+while :; do
+  wait_net
+  "$BIN" -c "$TOML" &
+  CHILD=$!
+  _start=$(date +%s)
+  wait "$CHILD"; _rc=$?
+  CHILD=""
+  _ran=$(( $(date +%s) - _start ))
+  echo "frpc_run: frpc exited rc=$_rc after ${_ran}s, retry in ${DELAY}s" >&2
+  # Long healthy run resets backoff; quick failures back off to 60s cap.
+  [ "$_ran" -ge 120 ] && DELAY=5
+  # interruptible sleep: TERM trap must not wait out the backoff
+  sleep "$DELAY" & wait $! 2>/dev/null
+  DELAY=$((DELAY*2)); [ "$DELAY" -gt 60 ] && DELAY=60
+done

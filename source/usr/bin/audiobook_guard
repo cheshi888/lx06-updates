@@ -1,0 +1,72 @@
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+. /usr/libexec/webui/features_lib.sh
+
+STATE="$FEAT_TMP/audiobook_guard.state"
+alog() { logger -t audiobook_guard "$1" 2>/dev/null; }
+vol_pct() {
+  amixer get mysoftvol 2>/dev/null | awk -F'[][]' '/%/{gsub(/%/,"",$2); print $2; exit}'
+}
+vol_set_pct() { # <pct>, honours children cap
+  _p="$1"
+  _cap=$(feat_children_cap)
+  [ -n "$_cap" ] && [ "$_p" -gt "$_cap" ] && _p="$_cap"
+  amixer sset mysoftvol $(( _p * 255 / 100 )) >/dev/null 2>&1
+}
+restore_vol() {
+  _orig=$(sed -n 's/^orig_pct=//p' "$STATE" 2>/dev/null | head -1)
+  case "$_orig" in ''|*[!0-9]*) return 0 ;; esac
+  vol_set_pct "$_orig"
+  rm -f "$STATE" 2>/dev/null
+}
+
+case "${1:-daemon}" in
+  status)
+    _dl=$(feat_kv_get "$FEAT_TIMER_CONF" deadline 0)
+    echo "deadline=$_dl"
+    feat_guard_pid audiobook >/dev/null && echo "running=1" || echo "running=0"
+    exit 0 ;;
+  daemon) ;;
+  *) echo "usage: $0 {daemon|status}" >&2; exit 2 ;;
+esac
+
+_dl=$(feat_kv_get "$FEAT_TIMER_CONF" deadline 0)
+case "$_dl" in ''|*[!0-9]*) _dl=0 ;; esac
+[ "$_dl" -gt "$(feat_now)" ] || exit 0
+exec 6>"$FEAT_TMP/audiobook_guard.lock" 2>/dev/null || exit 1
+flock -n 6 2>/dev/null || exit 0
+printf '%s\n' "$$" > "$FEAT_TMP/audiobook_guard.pid" 2>/dev/null
+trap 'restore_vol; rm -f "$FEAT_TMP/audiobook_guard.pid"; exit 0' TERM INT
+alog "audiobook timer armed, deadline=$_dl"
+
+while :; do
+  _dl=$(feat_kv_get "$FEAT_TIMER_CONF" deadline 0)
+  case "$_dl" in ''|*[!0-9]*) _dl=0 ;; esac
+  _remain=$((_dl - $(feat_now)))
+  if [ "$_dl" = "0" ] || [ "$_remain" -le 0 ]; then
+    if [ "$_dl" != "0" ]; then
+      timeout -t 4 ubus call mediaplayer player_play_operation \
+        '{"action":"pause","media":"common"}' >/dev/null 2>&1
+      feat_kv_set "$FEAT_TIMER_CONF" deadline 0
+      alog "sleep timer fired: faded out and paused"
+    else
+      alog "sleep timer cancelled"
+    fi
+    restore_vol
+    break
+  fi
+  if [ "$_remain" -le 60 ]; then
+    if [ ! -f "$STATE" ]; then
+      _cur=$(vol_pct); case "$_cur" in ''|*[!0-9]*) _cur=50 ;; esac
+      printf 'orig_pct=%s\n' "$_cur" > "$STATE" 2>/dev/null
+    fi
+    _orig=$(sed -n 's/^orig_pct=//p' "$STATE" 2>/dev/null | head -1)
+    case "$_orig" in ''|*[!0-9]*) _orig=50 ;; esac
+    vol_set_pct $(( _orig * _remain / 60 ))
+    sleep 5 6>&- & wait $! 2>/dev/null
+  else
+    sleep 10 6>&- & wait $! 2>/dev/null
+  fi
+done
+rm -f "$FEAT_TMP/audiobook_guard.pid" 2>/dev/null

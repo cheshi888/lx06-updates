@@ -20,10 +20,13 @@ if grep -rInE '(client_secret|auth\.token|api[_-]?key|password|secret)[[:space:]
 fi
 MD5=$(md5sum "$PKG" | awk '{print $1}')
 NAME=$(basename "$PKG")
-URL="https://github.com/$REPO/releases/download/v$VER/$NAME"
 gh release create "v$VER" "$PKG" --repo "$REPO" --title "LX06 热更新 $VER" --notes "$NOTES
 
 MD5: $MD5" 2>/dev/null || gh release upload "v$VER" "$PKG" --repo "$REPO" --clobber
+# private repo: device downloads via API asset URL + token
+ASSET_ID=$(gh api "repos/$REPO/releases/tags/v$VER" --jq ".assets[] | select(.name==\"$NAME\") | .id" | head -1)
+[ -n "$ASSET_ID" ] || { echo "asset id not found" >&2; exit 1; }
+URL="https://api.github.com/repos/$REPO/releases/assets/$ASSET_ID"
 cd "$(dirname "$0")"
 printf '{\n  "version": "%s",\n  "url": "%s",\n  "md5": "%s",\n  "notes": "%s"\n}\n' "$VER" "$URL" "$MD5" "$NOTES" > latest.json
 git add latest.json README.md publish_ota.sh

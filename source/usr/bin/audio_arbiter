@@ -1,0 +1,549 @@
+#!/bin/sh
+# LX06 v6: single audio-source arbiter.
+#
+# One state file, flock-serialised check-then-act, per-owner refcounts.
+# Sources (7.2.3 unified): ap sc bt dlna linein voice media test
+# karaoke squeeze mpd whitenoise tts features. Owners: any
+# [a-z0-9_]+ named slot (hook/bridge/guard/default/features2/
+# features3_<feat>/features4/music/web/...), refcounted per slot.
+# Soft acquire (4th arg "soft", whitenoise): recorded + exclusive
+# against other sources, but does NOT stop voice/pns/linein/media.
+# Busy acquire prints holder=<src> + holder_label=<中文> and writes
+# /tmp/audio_arbiter.busy for Web cards; rc=2, never queues/hangs.
+#
+# First holder wins; a different source acquiring while held gets
+# rc=2 (busy) and must retry after the holder idles out (bridge idle
+# release is 8s). Same source+owner re-acquire is refcounted.
+# On first acquire, linein + pns (mipns wake engine, the dmix PCM
+# holder) + mibrain voice are stopped gracefully
+# (NEVER kill -9 a PCM holder: AXG/4.9.61 leaks a kernel zombie
+# stream, hw:0,2 busy until reboot) and PCM release is awaited up
+# to 3s; timeout is reported as rc=3 + log, holder still recorded.
+# On last release, paused services are restored unless the user
+# explicitly stopped them (/data/audio_user_stop_<svc> marker).
+#
+# A reconcile daemon (auto-started on first acquire) drops refs
+# whose owner process died (bridge/guard pidfiles, shairport for
+# hook/ap) so a crashed holder can never wedge the voice engine.
+#
+# Usage: audio_arbiter acquire|release <src> [owner]
+#        audio_arbiter status|reconcile|daemon|check
+# rc: 0 ok, 2 busy (other source), 3 PCM wait timeout, 1 error
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+STATE=/tmp/audio_arbiter.state
+LOCKF=/tmp/audio_arbiter.lock
+PIDFILE=/tmp/audio_arbiter.pid
+PCM=/proc/asound/card0/pcm2p/sub0/status
+BUSYF=/tmp/audio_arbiter.busy
+SOURCES="ap sc bt dlna linein voice media test karaoke squeeze mpd whitenoise tts features"
+src_label() {
+  case "$1" in
+    ap) echo "AirPlay 投播" ;; sc) echo "Snapcast 接收" ;;
+    bt) echo "蓝牙入站播放" ;; dlna) echo "DLNA 投放" ;;
+    linein) echo "Line-in 输入" ;; voice) echo "语音助手" ;;
+    media) echo "本地/网盘播放" ;; test) echo "测试音" ;;
+    karaoke) echo "卡拉OK/变声" ;; squeeze) echo "Squeezelite(LMS)" ;;
+    mpd) echo "MPD 播放" ;; whitenoise) echo "白噪音" ;;
+    tts) echo "语音播报(TTS)" ;; features) echo "扩展功能播放" ;;
+    *) echo "$1" ;;
+  esac
+}
+src_ok() { case " $SOURCES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+owner_norm() { case "$1" in ''|*[!a-z0-9_]*) echo default ;; *) echo "$1" ;; esac; }
+
+log() { logger -t audio_arbiter "$1" 2>/dev/null; }
+
+arb_lock() {
+  exec 8>"$LOCKF" 2>/dev/null || return 1
+  _n=0
+  while ! flock -n 8 2>/dev/null; do
+    _n=$((_n + 1))
+    [ "$_n" -ge 150 ] && { exec 8>&-; return 1; }
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  return 0
+}
+arb_unlock() { flock -u 8 2>/dev/null; exec 8>&-; }
+
+# state helpers (call with lock held)
+st_get() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | head -1; }
+st_set() {
+  _tmp="$STATE.tmp.$$"
+  { [ -f "$STATE" ] && grep -v "^$1=" "$STATE" 2>/dev/null; printf '%s=%s\n' "$1" "$2"; } > "$_tmp" 2>/dev/null \
+    && mv -f "$_tmp" "$STATE" 2>/dev/null
+}
+total_refs() {
+  _t=0
+  for _v in $(sed -n 's/^ref_[a-z0-9_]*=//p' "$STATE" 2>/dev/null); do
+    case "$_v" in ''|*[!0-9]*) ;; *) _t=$((_t + _v)) ;; esac
+  done
+  echo "$_t"
+}
+src_refs() {
+  _t=0
+  for _v in $(sed -n "s/^ref_$1_[a-z0-9_]*=//p" "$STATE" 2>/dev/null); do
+    case "$_v" in ''|*[!0-9]*) ;; *) _t=$((_t + _v)) ;; esac
+  done
+  echo "$_t"
+}
+sync_legacy() {
+  for _s in ap sc; do
+    if [ "$(src_refs "$_s")" -gt 0 ]; then
+      touch "/tmp/audio_hold_$_s" 2>/dev/null
+    else
+      rm -f "/tmp/audio_hold_$_s" 2>/dev/null
+    fi
+  done
+  [ "$(st_get paused_voice)" = "1" ] && touch /tmp/audio_hold_voice 2>/dev/null || rm -f /tmp/audio_hold_voice 2>/dev/null
+  [ "$(st_get paused_linein)" = "1" ] && touch /tmp/audio_hold_linein 2>/dev/null || rm -f /tmp/audio_hold_linein 2>/dev/null
+}
+
+pcm_field() { sed -n "s/^$1[[:space:]]*:[[:space:]]*//p" "$PCM" 2>/dev/null | head -1; }
+pcm_owner_name() {
+  _o=$(pcm_field owner_pid)
+  case "$_o" in ''|*[!0-9]*) echo ""; return ;; esac
+  cat "/proc/$_o/comm" 2>/dev/null | tr -d '\n'
+}
+pcm_wedged() {
+  # 7.2.3 fix: absent owner_pid field is UNKNOWN, not wedged (old code
+  # treated empty as dead-owner and reported free over a live stream).
+  # Wedged = RUNNING + owner pid present but process dead + appl_ptr
+  # stuck across two samples (a dead owner whose stream still drains
+  # is not wedged). dmix-idle (owner alive, appl_ptr=0, delay<0) is
+  # classified separately and is NOT wedged.
+  [ -r "$PCM" ] || return 1
+  [ "$(pcm_field state)" = "RUNNING" ] || return 1
+  _o=$(pcm_field owner_pid)
+  case "$_o" in ''|*[!0-9]*) return 1 ;; esac
+  [ -d "/proc/$_o" ] && return 1
+  _a1=$(pcm_field appl_ptr); sleep 0.2 2>/dev/null || sleep 1
+  [ "$(pcm_field state)" = "RUNNING" ] || return 1
+  [ "$_a1" = "$(pcm_field appl_ptr)" ]
+}
+wait_pcm_free() {
+  # 0 = free / dmix-idle / wedged-stuck, 1 = timeout (live owner)
+  _w=0
+  while [ "$_w" -lt 30 ]; do
+    [ "$(pcm_field state)" != "RUNNING" ] && return 0
+    case "$(pcm_field delay)" in
+      -*) [ "$(pcm_field appl_ptr)" = "0" ] && return 0 ;;
+    esac
+    sleep 0.1 2>/dev/null || sleep 1
+    _w=$((_w + 1))
+  done
+  [ "$(pcm_field state)" != "RUNNING" ] && return 0
+  case "$(pcm_field delay)" in
+    -*) [ "$(pcm_field appl_ptr)" = "0" ] && return 0 ;;
+  esac
+  pcm_wedged && return 0
+  return 1
+}
+media_playing() {
+  _mf=$(timeout -s KILL -t 1 ubus call mediaplayer player_get_play_status "{}" 2>/dev/null | tr -d '\\\n\t\r ')
+  case "$_mf" in *'"status":1'*) return 0 ;; *) return 1 ;; esac
+}
+media_pause() {
+  timeout -s KILL -t 1 ubus call mediaplayer player_play_operation '{"action":"pause","media":"common"}' >/dev/null 2>&1
+  timeout -s KILL -t 1 ubus call mediaplayer player_play_operation '{"action":"pause","media":"app_ios"}' >/dev/null 2>&1
+}
+media_resume() {
+  timeout -s KILL -t 1 ubus call mediaplayer player_play_operation '{"action":"play","media":"common"}' >/dev/null 2>&1
+}
+
+pause_others() { # <src>
+  # first acquire only; marks what WE paused so release restores exactly that
+  # Local/cloud playback in progress: cast/feature acquire pauses it
+  # and release resumes it (never silently overlaps, never hangs).
+  if [ "$1" != "media" ] && media_playing; then
+    st_set paused_media 1
+    media_pause
+    log "paused local media playback for $1 (resume on release)"
+  fi
+  if pidof linein >/dev/null 2>&1; then
+    st_set paused_linein 1
+    /etc/init.d/linein stop >/dev/null 2>&1
+  fi
+  if pidof mibrain_service >/dev/null 2>&1; then
+    st_set paused_voice 1
+    /etc/init.d/mibrain_service stop >/dev/null 2>&1
+  fi
+  # mipns-xiaomi is a procd instance of pns (S55), NOT of
+  # mibrain_service: stopping mibrain alone leaves mipns holding
+  # the dmix slave on hw:0,2 forever (appl_ptr=0, delay<0 free-run),
+  # so direct-hw bridge playback gets EBUSY. Stop pns to free PCM.
+  if pidof mipns-xiaomi >/dev/null 2>&1; then
+    st_set paused_pns 1
+    /etc/init.d/pns stop >/dev/null 2>&1
+  fi
+  # dead-owner zombie already present: bounce ONLY our bridge aplay,
+  # and only after appl_ptr is confirmed stuck across two samples.
+  if pcm_wedged; then
+    _a1=$(pcm_field appl_ptr); sleep 0.2 2>/dev/null || sleep 1; _a2=$(pcm_field appl_ptr)
+    if pcm_wedged && [ "$_a1" = "$_a2" ]; then
+      log "wedged PCM (dead owner, appl_ptr stuck $_a1); bouncing bridge aplay"
+      for _p in $(pgrep -x aplay 2>/dev/null); do
+        _cmd=$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null)
+        case "$_cmd" in *shairport-sync-audio*|*snapcast-audio*) kill -9 "$_p" 2>/dev/null ;; esac
+      done
+    fi
+  fi
+}
+
+# Resume one paused service. The paused flag is cleared only once the
+# process is actually back (or the user-stop marker says leave it):
+# clearing it before `start` (old code) lost the retry forever when
+# start failed/raced, leaving voice/pns/linein permanently off.
+# reconcile re-calls resume_others while total=0 and a flag remains.
+resume_one() { # flag proc init marker label
+  [ "$(st_get "$1")" = "1" ] || return 0
+  if [ -f "$4" ]; then
+    log "$5 not restored: user stop marker present"
+    st_set "$1" 0
+  elif pidof "$2" >/dev/null 2>&1; then
+    st_set "$1" 0
+  else
+    "$3" start >/dev/null 2>&1
+    # procd start is async; brief wait so the common case clears now
+    _rw=0
+    while [ "$_rw" -lt 10 ] && ! pidof "$2" >/dev/null 2>&1; do
+      sleep 0.1 2>/dev/null || sleep 1; _rw=$((_rw + 1))
+    done
+    if pidof "$2" >/dev/null 2>&1; then
+      st_set "$1" 0
+    else
+      log "$5 resume: $2 not back yet, reconcile will retry"
+    fi
+  fi
+}
+resume_others() {
+  if [ "$(st_get paused_media)" = "1" ]; then
+    if [ -f /data/audio_user_stop_media ]; then
+      st_set paused_media 0
+    elif media_playing; then
+      st_set paused_media 0
+    else
+      media_resume
+      sleep 0.5 2>/dev/null || sleep 1
+      if media_playing; then st_set paused_media 0
+      else log "media resume not confirmed, reconcile will retry"; fi
+    fi
+  fi
+  resume_one paused_pns mipns-xiaomi /etc/init.d/pns /data/audio_user_stop_pns pns
+  resume_one paused_voice mibrain_service /etc/init.d/mibrain_service /data/audio_user_stop_voice voice
+  resume_one paused_linein linein /etc/init.d/linein /data/audio_user_stop_linein linein
+}
+
+ensure_daemon() {
+  _p=$(cat "$PIDFILE" 2>/dev/null)
+  case "$_p" in ''|*[!0-9]*) _p="" ;; esac
+  # pid reuse: a live unrelated pid in the pidfile must not suppress
+  # the reconcile daemon forever; verify it is really our daemon
+  if [ -n "$_p" ] && [ -d "/proc/$_p" ] && \
+     tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q 'audio_arbiter daemon'; then
+    return 0
+  fi
+  "$0" daemon >/dev/null 2>&1 &
+  return 0
+}
+
+do_acquire() {
+  _src="$1"; _owner=$(owner_norm "${2:-default}"); _mode="${3:-}"
+  src_ok "$_src" || { echo "bad src" >&2; return 1; }
+  ensure_daemon
+  arb_lock || return 1
+  _holder=$(st_get holder)
+  _total=$(total_refs)
+  if [ "$_total" -gt 0 ] && [ -z "$_holder" ]; then
+    for _s in $SOURCES; do
+      [ "$(src_refs "$_s")" -gt 0 ] && { _holder="$_s"; break; }
+    done
+  fi
+  if [ "$_total" -gt 0 ] && [ -n "$_holder" ] && [ "$_holder" != "$_src" ]; then
+    log "acquire $_src/$_owner busy: held by $_holder"
+    printf 'src=%s\nowner=%s\nholder=%s\nholder_label=%s\nts=%s\n' \
+      "$_src" "$_owner" "$_holder" "$(src_label "$_holder")" "$(date +%s 2>/dev/null)" > "$BUSYF" 2>/dev/null
+    printf 'holder=%s\nholder_label=%s\n' "$_holder" "$(src_label "$_holder")"
+    arb_unlock
+    return 2
+  fi
+  _key="ref_${_src}_${_owner}"
+  _cur=$(st_get "$_key"); case "$_cur" in ''|*[!0-9]*) _cur=0 ;; esac
+  st_set "$_key" $((_cur + 1))
+  st_set holder "$_src"
+  st_set updated "$(date +%s 2>/dev/null)"
+  [ "$_mode" = "soft" ] && st_set soft 1
+  _rc=0
+  if [ "$_total" -eq 0 ] && [ "$_mode" != "soft" ]; then
+    pause_others "$_src"
+    if ! wait_pcm_free; then
+      _on=$(pcm_owner_name)
+      case "$_on" in
+        mediaplayer|quickplayer|aplay|bluealsa-aplay)
+          # PCM still held by a real player we could not pause:
+          # roll back and report busy naming it (no fake acquire,
+          # no EBUSY loop in the caller, no hang).
+          if [ "$_src" != "media" ]; then
+            st_set "$_key" "$_cur"
+            [ "$(total_refs)" -eq 0 ] && { st_set holder ""; resume_others; }
+            printf 'src=%s\nowner=%s\nholder=media\nholder_label=%s\nts=%s\n' \
+              "$_src" "$_owner" "$(src_label media)" "$(date +%s 2>/dev/null)" > "$BUSYF" 2>/dev/null
+            printf 'holder=media\nholder_label=%s\n' "$(src_label media)"
+            log "acquire $_src/$_owner busy: PCM held by $_on"
+            sync_legacy; arb_unlock; return 2
+          fi
+          ;;
+      esac
+      log "acquire $_src/$_owner: PCM still RUNNING after wait (owner=$(pcm_field owner_pid) $_on)"
+      st_set pcm_wait timeout
+      _rc=3
+    else
+      st_set pcm_wait ok
+    fi
+  fi
+  rm -f "$BUSYF" 2>/dev/null
+  sync_legacy
+  arb_unlock
+  return $_rc
+}
+do_release() {
+  _src="$1"; _owner=$(owner_norm "${2:-default}")
+  src_ok "$_src" || { echo "bad src" >&2; return 1; }
+  arb_lock || return 1
+  _key="ref_${_src}_${_owner}"
+  _cur=$(st_get "$_key"); case "$_cur" in ''|*[!0-9]*) _cur=0 ;; esac
+  [ "$_cur" -gt 0 ] && _cur=$((_cur - 1))
+  st_set "$_key" "$_cur"
+  if [ "$(total_refs)" -eq 0 ]; then
+    st_set holder ""
+    st_set soft 0
+    resume_others
+  fi
+  st_set updated "$(date +%s 2>/dev/null)"
+  sync_legacy
+  arb_unlock
+  return 0
+}
+
+drop_ref() { # src owner reason (lock held by caller via do_reconcile)
+  _key="ref_$1_$2"
+  _cur=$(st_get "$_key"); case "$_cur" in ''|*[!0-9]*) _cur=0 ;; esac
+  if [ "$_cur" -gt 0 ]; then
+    log "reconcile: dropping $1/$2 refs=$_cur ($3)"
+    st_set "$_key" 0
+  fi
+}
+
+do_reconcile() {
+  arb_lock || return 1
+  # bridge/guard owner died?
+  for _s in ap sc; do
+    _bp=$(cat "/tmp/audio_bridge_$_s.pid" 2>/dev/null)
+    case "$_bp" in ''|*[!0-9]*) _bp="" ;; esac
+    if [ -z "$_bp" ] || [ ! -d "/proc/$_bp" ]; then
+      # only drop if a pidfile existed (bridge ran before) or refs stale >60s
+      [ -f "/tmp/audio_bridge_$_s.pid" ] && drop_ref "$_s" bridge "bridge pid dead"
+    fi
+    _gp=$(cat "/tmp/audio_hold_guard_$_s.pid" 2>/dev/null)
+    case "$_gp" in ''|*[!0-9]*) _gp="" ;; esac
+    if [ -f "/tmp/audio_hold_guard_$_s.pid" ] && { [ -z "$_gp" ] || [ ! -d "/proc/$_gp" ]; }; then
+      drop_ref "$_s" guard "guard pid dead"
+    fi
+  done
+  # shairport died without after-play hook?
+  pidof shairport-sync >/dev/null 2>&1 || drop_ref ap hook "shairport not running"
+  # bridge owners for squeeze/mpd + named feature slots with pidfiles
+  for _s in squeeze mpd; do
+    _bp=$(cat "/tmp/audio_bridge_$_s.pid" 2>/dev/null)
+    case "$_bp" in ''|*[!0-9]*) _bp="" ;; esac
+    if [ -f "/tmp/audio_bridge_$_s.pid" ] && { [ -z "$_bp" ] || [ ! -d "/proc/$_bp" ]; }; then
+      drop_ref "$_s" bridge "bridge pid dead"
+    fi
+  done
+  # media holder whose playback ended/stopped: release so cast and
+  # features are not blocked forever (grace 15s after acquire).
+  if [ "$(src_refs media)" -gt 0 ]; then
+    _upd=$(st_get updated); case "$_upd" in ''|*[!0-9]*) _upd=0 ;; esac
+    _now=$(date +%s 2>/dev/null); case "$_now" in ''|*[!0-9]*) _now=0 ;; esac
+    if [ $((_now - _upd)) -gt 15 ] && ! media_playing; then
+      for _k in $(sed -n 's/^\(ref_media_[a-z0-9_]*\)=.*/\1/p' "$STATE" 2>/dev/null); do
+        st_set "$_k" 0
+      done
+      log "reconcile: media refs dropped (mediaplayer not playing)"
+    fi
+  fi
+  # test tone / whitenoise / karaoke pidfile owners died
+  if [ "$(src_refs test)" -gt 0 ] && ! pgrep -f lx06_test.wav >/dev/null 2>&1; then
+    for _k in $(sed -n 's/^\(ref_test_[a-z0-9_]*\)=.*/\1/p' "$STATE" 2>/dev/null); do st_set "$_k" 0; done
+  fi
+  _wp=$(cat /tmp/features2/whitenoise.pid 2>/dev/null)
+  if [ "$(src_refs whitenoise)" -gt 0 ] && [ -f /tmp/features2/whitenoise.pid ] && \
+     { case "$_wp" in ''|*[!0-9]*) true ;; *) [ ! -d "/proc/$_wp" ] ;; esac; }; then
+    for _k in $(sed -n 's/^\(ref_whitenoise_[a-z0-9_]*\)=.*/\1/p' "$STATE" 2>/dev/null); do st_set "$_k" 0; done
+  fi
+  _kp=$(cat /tmp/features4/karaoke.pid 2>/dev/null)
+  if [ "$(src_refs karaoke)" -gt 0 ] && [ -f /tmp/features4/karaoke.pid ] && \
+     { case "$_kp" in ''|*[!0-9]*) true ;; *) [ ! -d "/proc/$_kp" ] ;; esac; }; then
+    for _k in $(sed -n 's/^\(ref_karaoke_[a-z0-9_]*\)=.*/\1/p' "$STATE" 2>/dev/null); do st_set "$_k" 0; done
+  fi
+  # respawn race: stop occasionally loses to procd respawn (observed
+  # on device for pns); while a holder is active, re-stop anything we
+  # paused that came back, so the exclusive stream is not wedged and
+  # voice does not talk over the cast. This also covers a resume that
+  # was still in flight when the next acquire landed.
+  if [ "$(total_refs)" -gt 0 ]; then
+    if [ "$(st_get paused_pns)" = "1" ] && pidof mipns-xiaomi >/dev/null 2>&1; then
+      log "reconcile: mipns respawned during exclusive hold, re-stopping pns"
+      /etc/init.d/pns stop >/dev/null 2>&1
+    fi
+    if [ "$(st_get paused_voice)" = "1" ] && pidof mibrain_service >/dev/null 2>&1; then
+      log "reconcile: mibrain respawned during exclusive hold, re-stopping"
+      /etc/init.d/mibrain_service stop >/dev/null 2>&1
+    fi
+    if [ "$(st_get paused_linein)" = "1" ] && pidof linein >/dev/null 2>&1; then
+      log "reconcile: linein respawned during exclusive hold, re-stopping"
+      /etc/init.d/linein stop >/dev/null 2>&1
+    fi
+  fi
+  # --- inbound sources with no hook: BT A2DP sink + DLNA/media ---
+  # bluealsa-aplay is resident; activity = wchar advancing.
+  _btpid=$(pidof bluealsa-aplay 2>/dev/null | awk '{print $1}')
+  if [ -n "$_btpid" ]; then
+    _bw=$(sed -n 's/^wchar: //p' "/proc/$_btpid/io" 2>/dev/null)
+    case "$_bw" in ''|*[!0-9]*) _bw=0 ;; esac
+    _bpw=$(cat /tmp/audio_bt_wchar 2>/dev/null); case "$_bpw" in ''|*[!0-9]*) _bpw="$_bw" ;; esac
+    _bidle=$(cat /tmp/audio_bt_idle 2>/dev/null); case "$_bidle" in ''|*[!0-9]*) _bidle=0 ;; esac
+    printf '%s\n' "$_bw" > /tmp/audio_bt_wchar 2>/dev/null
+    # external/dual output: bluealsa-aplay wchar also advances for
+    # our own A2DP-source activity, adopting a false bt holder that
+    # then blocks test tone/local sources (verified 2026-12-27,
+    # phone not connected yet holder=bt). Skip adoption then.
+    _bt_out=$(sed -n 's/^output=//p' /data/webui/btcast/btcast.conf 2>/dev/null | head -1)
+    if [ "$_bw" -gt "$_bpw" ] && [ "$_bt_out" != "external" ] && [ "$_bt_out" != "dual" ]; then
+      printf '0\n' > /tmp/audio_bt_idle 2>/dev/null
+      _h=$(st_get holder)
+      if [ "$(total_refs)" -eq 0 ] || [ "$_h" = "bt" ]; then
+        st_set ref_bt_bluealsa 1; st_set holder bt; st_set soft 1
+        st_set updated "$(date +%s 2>/dev/null)"
+      elif [ "$(st_get bt_stopped)" != "1" ]; then
+        printf 'src=bt\nowner=bluealsa\nholder=%s\nholder_label=%s\nts=%s\n' \
+          "$_h" "$(src_label "$_h")" "$(date +%s 2>/dev/null)" > "$BUSYF" 2>/dev/null
+        log "bt inbound while $_h holds speaker: pausing bluealsa-aplay (SIGSTOP, resume on free)"
+        kill -STOP "$_btpid" 2>/dev/null; st_set bt_stopped 1
+      fi
+    else
+      _bidle=$((_bidle + 1)); printf '%s\n' "$_bidle" > /tmp/audio_bt_idle 2>/dev/null
+      if [ "$(st_get holder)" = "bt" ] && [ "$_bidle" -ge 2 ]; then
+        st_set ref_bt_bluealsa 0
+      fi
+    fi
+    if [ "$(st_get bt_stopped)" = "1" ] && [ "$(total_refs)" -eq 0 ]; then
+      kill -CONT "$_btpid" 2>/dev/null; st_set bt_stopped 0
+      log "bt inbound resumed (speaker free)"
+    fi
+  fi
+  # DLNA / stock-app playback bypasses music_lib: adopt as media
+  # holder (soft) so cast pauses it and local play sees the holder.
+  if [ "$(total_refs)" -eq 0 ]; then
+    case "$(pcm_owner_name)" in
+      mediaplayer|quickplayer)
+        if media_playing; then
+          st_set ref_media_dlna 1; st_set holder media; st_set soft 1
+          st_set updated "$(date +%s 2>/dev/null)"
+          log "adopted stock/DLNA media playback as media holder"
+        fi
+        ;;
+    esac
+  fi
+  if [ "$(total_refs)" -eq 0 ] && { [ -n "$(st_get holder)" ] || \
+       [ "$(st_get paused_voice)" = "1" ] || [ "$(st_get paused_pns)" = "1" ] || [ "$(st_get paused_linein)" = "1" ] || [ "$(st_get paused_media)" = "1" ]; }; then
+    st_set holder ""
+    st_set soft 0
+    resume_others
+  fi
+  sync_legacy
+  arb_unlock
+  return 0
+}
+
+pcm_class() {
+  # dmix-idle: slave free-runs with appl_ptr=0/delay<0 while mipns
+  # holds the dmix PCM open for wake/TTS. Stock behaviour, not a
+  # leak: owner alive, PCM closes when pns stops. wedged: owner
+  # dead but stream still RUNNING (kill -9 leak, needs reboot).
+  [ "$(pcm_field state)" = "RUNNING" ] || { echo free; return; }
+  if pcm_wedged; then echo wedged; return; fi
+  case "$(pcm_field delay)" in
+    -*) [ "$(pcm_field appl_ptr)" = "0" ] && { echo dmix-idle; return; } ;;
+  esac
+  echo running
+}
+do_status() {
+  arb_lock || return 1
+  _h=$(st_get holder)
+  printf 'holder=%s\nholder_label=%s\nrefs_ap=%s\nrefs_sc=%s\ntotal_refs=%s\nsoft=%s\npaused_voice=%s\npaused_pns=%s\npaused_linein=%s\npaused_media=%s\npcm_wait=%s\npcm_state=%s\npcm_owner=%s\npcm_owner_name=%s\npcm_delay=%s\npcm_class=%s\nupdated=%s\n' \
+    "$_h" "$(src_label "$_h")" "$(src_refs ap)" "$(src_refs sc)" "$(total_refs)" \
+    "$(st_get soft)" "$(st_get paused_voice)" "$(st_get paused_pns)" "$(st_get paused_linein)" "$(st_get paused_media)" "$(st_get pcm_wait)" \
+    "$(pcm_field state)" "$(pcm_field owner_pid)" "$(pcm_owner_name)" "$(pcm_field delay)" "$(pcm_class)" "$(st_get updated)"
+  for _s in $SOURCES; do printf 'refs_%s=%s\n' "$_s" "$(src_refs "$_s")"; done
+  if [ -f "$BUSYF" ]; then
+    printf 'busy_src=%s\nbusy_holder=%s\nbusy_holder_label=%s\nbusy_ts=%s\n' \
+      "$(sed -n 's/^src=//p' "$BUSYF" | head -1)" \
+      "$(sed -n 's/^holder=//p' "$BUSYF" | head -1)" \
+      "$(sed -n 's/^holder_label=//p' "$BUSYF" | head -1)" \
+      "$(sed -n 's/^ts=//p' "$BUSYF" | head -1)"
+  fi
+  arb_unlock
+  return 0
+}
+do_check() { # <src> rc0 free-or-same, rc2 busy (prints holder)
+  src_ok "$1" || { echo "bad src" >&2; return 1; }
+  arb_lock || return 1
+  _h=$(st_get holder); _t=$(total_refs)
+  arb_unlock
+  if [ "$_t" -gt 0 ] && [ -n "$_h" ] && [ "$_h" != "$1" ]; then
+    printf 'holder=%s\nholder_label=%s\n' "$_h" "$(src_label "$_h")"
+    return 2
+  fi
+  return 0
+}
+
+case "${1:-status}" in
+  acquire) do_acquire "$2" "$3" "$4"; exit $? ;;
+  release) do_release "$2" "$3"; exit $? ;;
+  releaseall)
+    src_ok "$2" || exit 1
+    _o=$(owner_norm "${3:-default}"); _n=0
+    while [ "$_n" -lt 20 ]; do
+      _c=$(sed -n "s/^ref_$2_${_o}=//p" "$STATE" 2>/dev/null | head -1)
+      case "$_c" in ''|0|*[!0-9]*) break ;; esac
+      do_release "$2" "$_o" >/dev/null 2>&1; _n=$((_n + 1))
+    done
+    exit 0 ;;
+  check) do_check "$2"; exit $? ;;
+  label) src_label "$2"; exit 0 ;;
+  holder) sed -n 's/^holder=//p' "$STATE" 2>/dev/null | head -1; exit 0 ;;
+  status)  do_status; exit $? ;;
+  reconcile|check) do_reconcile; exit $? ;;
+  daemon)
+    # single instance: ensure_daemon races must not spawn two loops
+    exec 7>/tmp/audio_arbiter.daemon.lock 2>/dev/null || exit 1
+    flock -n 7 2>/dev/null || exit 0
+    echo $$ > "$PIDFILE" 2>/dev/null
+    trap 'rm -f "$PIDFILE"; exit 0' TERM INT
+    # self-restart when hotupdate replaces this script under us
+    _self_md5=$(md5sum "$0" 2>/dev/null | awk '{print $1}')
+    while true; do
+      do_reconcile
+      _now_md5=$(md5sum "$0" 2>/dev/null | awk '{print $1}')
+      if [ -n "$_now_md5" ] && [ "$_now_md5" != "$_self_md5" ]; then
+        log "daemon self-restart: script changed by hotupdate"
+        exec "$0" daemon
+      fi
+      sleep 5
+    done
+    ;;
+  *) echo "usage: $0 {acquire|release|check} <src> [owner] [soft] | status|holder|label <src>|reconcile|daemon" >&2; exit 2 ;;
+esac

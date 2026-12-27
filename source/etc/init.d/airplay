@@ -1,0 +1,250 @@
+#!/bin/sh /etc/rc.common
+# LX06 v5n: AirPlay 1 wireless audio receiver (Shairport-Sync 4.3.7, aarch64 static musl)
+#   shairport-sync decodes AirPlay (ALAC / AES) -> raw PCM 44100Hz S16LE stereo to a FIFO
+#   audio bridge reads the FIFO (opened O_RDWR so the writer never stalls) and plays via aplay
+#   runtime config /tmp/shairport-sync.conf is generated from /etc/shairport-sync.conf + /data/airplay_*
+START=99
+USE_PROCD=1
+
+AP_FIFO=/tmp/shairport-sync-audio
+AP_LOG=/tmp/airplay.log
+AP_CONF=/tmp/shairport-sync.conf
+
+
+# 列出打开了指定 FIFO 的进程（只做 fd 精确匹配，不用宽泛的 pgrep -f，避免误杀包含同名路径的 shell）
+fifo_users() {
+  _fu=""
+  for _p in $(pgrep -x aplay 2>/dev/null) $(pgrep -x cat 2>/dev/null) $(pgrep -x sh 2>/dev/null) $(pgrep -x ash 2>/dev/null); do
+    [ "$_p" = "$$" ] && continue
+    for _fd in 0 1 2 3 4 5; do
+      _t=$(readlink "/proc/$_p/fd/$_fd" 2>/dev/null) || continue
+      case "$_t" in "$1"|"$1 (deleted)") _fu="$_fu $_p"; break ;; esac
+    done
+  done
+  printf '%s' "$_fu"
+}
+
+boot() {
+  # 可在 Web 服务页停止并保持关闭；/data/airplay_disabled 存在时开机不自动启动
+  [ -f /data/airplay_disabled ] && return 0
+  [ -x /usr/bin/shairport-sync ] || return 0
+  start "$@"
+}
+
+# 生成运行时配置：基础配置来自只读根文件系统，用户可调参数保存在 /data 并安全校验后写入
+build_config() {
+  _vol=$(cat /data/airplay_volume 2>/dev/null | tr -d ' \r\n')
+  _vol=$(awk -v v="$_vol" 'BEGIN { if (v !~ /^-?[0-9]+(\.[0-9]+)?$/) v = -18.0; if (v+0 > 0) v = 0; if (v+0 < -30) v = -30; printf "%.1f", v+0 }' 2>/dev/null)
+  [ -n "$_vol" ] || _vol="-18.0"
+
+  _ign=$(cat /data/airplay_ignore_vol 2>/dev/null | tr -d ' \r\n')
+  [ "$_ign" = "yes" ] || _ign="no"
+
+  _int=$(cat /data/airplay_interrupt 2>/dev/null | tr -d ' \r\n')
+  [ "$_int" = "no" ] || _int="yes"
+
+  _latms=$(cat /data/airplay_latency_ms 2>/dev/null | tr -d ' \r\n')
+  case "$_latms" in ''|*[!0-9-]*) _latms=-1300 ;; esac
+  [ "$_latms" -gt 2000 ] 2>/dev/null && _latms=2000
+  [ "$_latms" -lt -2000 ] 2>/dev/null && _latms=-2000
+  _lat=$(awk -v m="$_latms" 'BEGIN { printf "%.3f", m/1000 }' 2>/dev/null)
+  [ -n "$_lat" ] || _lat="-1.300"
+
+  # v5o: output buffer (shairport pipe backend default is 1.0s -> biggest latency chunk)
+  _bufms=$(cat /data/airplay_buf_ms 2>/dev/null | tr -d ' \r\n')
+  case "$_bufms" in ''|*[!0-9]*) _bufms=120 ;; esac
+  [ "$_bufms" -lt 20 ] 2>/dev/null && _bufms=20
+  [ "$_bufms" -gt 1000 ] 2>/dev/null && _bufms=1000
+  _buf=$(awk -v m="$_bufms" 'BEGIN { printf "%.3f", m/1000 }' 2>/dev/null)
+  [ -n "$_buf" ] || _buf="0.120"
+
+  if [ -f /etc/shairport-sync.conf ]; then
+    sed -e "s|^\([[:space:]]*default_airplay_volume[[:space:]]*=[[:space:]]*\).*|\1${_vol};|" \
+        -e "s|^\([[:space:]]*ignore_volume_control[[:space:]]*=[[:space:]]*\).*|\1\"${_ign}\";|" \
+        -e "s|^\([[:space:]]*audio_backend_latency_offset_in_seconds[[:space:]]*=[[:space:]]*\).*|\1${_lat};|" \
+        -e "s|^\([[:space:]]*audio_backend_buffer_desired_length_in_seconds[[:space:]]*=[[:space:]]*\).*|\1${_buf};|" \
+        -e "s|^\([[:space:]]*allow_session_interruption[[:space:]]*=[[:space:]]*\).*|\1\"${_int}\";|" \
+        /etc/shairport-sync.conf > "$AP_CONF" 2>/dev/null
+  fi
+  if [ ! -s "$AP_CONF" ] && [ -f /etc/shairport-sync.conf ]; then
+    cp /etc/shairport-sync.conf "$AP_CONF" 2>/dev/null
+  fi
+}
+
+
+# ---- audio device arbitration (v5n) ----
+# mipns-xiaomi (mibrain_service) opens hw:0,2 at boot and can leave a free-running
+# zombie stream (owner_pid gone, appl_ptr stuck at 0). Later aplay "works" but the
+# amp plays garbage -> 用户听到啸叫、没有歌声. Pause the voice engine while we own
+# the speaker, and restore it when the last stream service stops.
+pcm_status_field() {
+  sed -n "s/^$1:[[:space:]]*//p" /proc/asound/card0/pcm2p/sub0/status 2>/dev/null | head -1
+}
+
+pcm_wedged() {
+  _st=/proc/asound/card0/pcm2p/sub0/status
+  [ -r "$_st" ] || return 1
+  _state=$(pcm_status_field state)
+  [ "$_state" = "RUNNING" ] || return 1
+  _owner=$(pcm_status_field owner_pid)
+  if [ -n "$_owner" ] && [ ! -d "/proc/$_owner" ]; then
+    return 0
+  fi
+  # appl_ptr=0 + delay<0 with a live owner is the stock dmix-idle
+  # free-run (mipns holds dmixer open), NOT a wedge. Only a dead
+  # owner means a leaked stream.
+  return 1
+}
+
+stream_hold() {
+  # $1 = ap|sc
+  mkdir -p /tmp
+  touch "/tmp/audio_hold_$1" 2>/dev/null
+  # 无论语音引擎当前是否在跑，都记下「因流服务暂停」以便 stop 时恢复
+  touch /tmp/voice_paused_by_stream 2>/dev/null
+  if pidof mipns-xiaomi >/dev/null 2>&1 || pidof mibrain_service >/dev/null 2>&1; then
+    /etc/init.d/mibrain_service stop >/dev/null 2>&1
+    # mipns is a pns (S55) procd instance, not mibrain_service's
+    # child: stop pns or hw:0,2 stays busy (dmix-idle free-run).
+    /etc/init.d/pns stop >/dev/null 2>&1
+  fi
+  # wait until playback device is no longer RUNNING
+  _w=0
+  while [ "$_w" -lt 30 ]; do
+    _state=$(pcm_status_field state)
+    if [ "$_state" != "RUNNING" ]; then
+      break
+    fi
+    sleep 0.1
+    _w=$((_w + 1))
+  done
+  # last resort: wedge reset by bouncing voice engine once
+  if pcm_wedged; then
+    /etc/init.d/pns stop >/dev/null 2>&1
+    /etc/init.d/mibrain_service stop >/dev/null 2>&1
+    sleep 0.3
+  fi
+  return 0
+}
+
+stream_release() {
+  # $1 = ap|sc
+  rm -f "/tmp/audio_hold_$1" 2>/dev/null
+  if [ ! -f /tmp/audio_hold_ap ] && [ ! -f /tmp/audio_hold_sc ]; then
+    if [ -f /tmp/voice_paused_by_stream ]; then
+      rm -f /tmp/voice_paused_by_stream 2>/dev/null
+      /etc/init.d/pns start >/dev/null 2>&1
+      /etc/init.d/mibrain_service start >/dev/null 2>&1
+    fi
+  fi
+  return 0
+}
+
+
+# 专用播放配置：保留 mysoftvol 主音量，绕开 dmixer。
+# 原因：mipns/dmix 组合会把 hw:0,2 占成 free-run 僵尸流（appl_ptr 卡 0），
+# aplay 经 default 写入后 wchar=0，喇叭只剩啸叫。流服务独占时用 plughw 直通。
+STREAM_ASOUND=/tmp/v5n_stream.asound
+write_stream_asound() {
+  cat > "$STREAM_ASOUND.tmp.$$" <<'EOF'
+defaults.pcm.rate_converter "speexrate_medium"
+# ALSA_CONFIG_PATH replaces the stock config, so define hw/plug explicitly
+# (plughw:0,2 alias lives in stock alsa.conf and would disappear otherwise).
+pcm.hwout {
+  type hw
+  card 0
+  device 2
+}
+pcm.plugout {
+  type plug
+  slave.pcm "hwout"
+}
+pcm.!default {
+  type plug
+  slave {
+    pcm {
+      type softvol
+      slave.pcm "plugout"
+      control {
+        name "mysoftvol"
+        card 0
+      }
+      min_dB -51.0
+      max_dB 0.0
+    }
+    channels 2
+    format S16_LE
+    rate 48000
+  }
+}
+ctl.!default {
+  type hw
+  card 0
+}
+EOF
+  mv -f "$STREAM_ASOUND.tmp.$$" "$STREAM_ASOUND" 2>/dev/null
+}
+
+start_service() {
+  local name
+  mkdir -p /data 2>/dev/null
+  [ -x /usr/bin/shairport-sync ] || return 0
+  write_stream_asound
+  # v5o: 不再开机即 stream_hold（那会永久停掉语音引擎 -> 开机 TTS/播报 IP 死亡）。
+  # 音频仲裁改为按播放会话进行：shairport-sync.conf 的 run_this_before_play_begins /
+  # run_this_after_play_ends 钩子调用 /usr/bin/audio_hold|audio_release，
+  # 播放前清僵尸流并暂停语音引擎，播放结束后自动恢复。
+  name=$(cat /data/airplay_name 2>/dev/null | tr -d '\r\n')
+  build_config
+
+  rm -f "$AP_FIFO" "$AP_LOG" 2>/dev/null
+  mkfifo "$AP_FIFO" 2>/dev/null
+  : > "$AP_LOG" 2>/dev/null
+
+  procd_open_instance shairport
+  # v5p: use airplay_run to wait for STA IPv4 before exec'ing shairport-sync,
+  # avoiding mDNS multicast failure respawn storm in AP/unprovisioned mode.
+  if [ -n "$name" ]; then
+    procd_set_param command /usr/bin/airplay_run -c "$AP_CONF" -a "$name"
+  else
+    procd_set_param command /usr/bin/airplay_run -c "$AP_CONF"
+  fi
+  procd_set_param respawn 3600 5 10
+  procd_set_param stdout 0
+  procd_set_param stderr 0
+  procd_close_instance
+
+  # 音频桥接：保持 FIFO 读写描述符常开，写端（shairport-sync）不会因读端短暂消失而收到 SIGPIPE；
+  # aplay 直接读 FIFO，退出后循环自动重新打开。
+  procd_open_instance audio_bridge
+  # v5q: ALSA_CONFIG_PATH MUST point at /tmp/v5n_stream.asound, otherwise aplay
+  # falls back to /etc/asound.conf (mysoftvol + dmixer) and shares the dmixer
+  # zombie stream with mipns/linein -> intermittent silence with no error.
+  procd_set_param command /usr/bin/audio_bridge "$AP_FIFO" 44100 ap
+  procd_set_param respawn 3600 5 10
+  procd_set_param term_timeout 5
+  procd_set_param stdout 0
+  procd_set_param stderr 0
+  procd_close_instance
+
+  # 独立看门狗：流服务持有时持续压制 mipns，避免 procd 重新拉起后再次占死 hw:0,2；
+  # 同时把 /tmp/airplay.log 限制在 32KB 内，防止异常重启刷爆内存盘
+  procd_open_instance voice_guard
+  procd_set_param command /bin/sh -c 'while true; do sz=$(wc -c < /tmp/airplay.log 2>/dev/null); if [ "${sz:-0}" -gt 32768 ] 2>/dev/null; then tail -n 120 /tmp/airplay.log > /tmp/airplay.log.r 2>/dev/null && cat /tmp/airplay.log.r > /tmp/airplay.log 2>/dev/null; rm -f /tmp/airplay.log.r; fi; sleep 1; done'
+  procd_set_param respawn 3600 5 10
+  procd_set_param stdout 0
+  procd_set_param stderr 0
+  procd_close_instance
+
+}
+
+stop_service() {
+  # v6: NEVER kill -9 FIFO/PCM holders (kernel zombie stream).
+  # procd sends SIGTERM to instances; audio_bridge traps TERM,
+  # stops aplay cleanly (PCM close) and releases the arbiter.
+  # Here we only drop the hook/guard refs that a killed daemon
+  # may not release itself; arbiter reconcile is the backstop.
+  AUDIO_HOLD_OWNER=hook /usr/bin/audio_release ap >/dev/null 2>&1
+  AUDIO_HOLD_OWNER=guard /usr/bin/audio_release ap >/dev/null 2>&1
+  return 0
+}

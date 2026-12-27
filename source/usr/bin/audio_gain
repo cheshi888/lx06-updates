@@ -1,0 +1,133 @@
+#!/bin/sh
+# LX06 TAS5805M output level control (safe, datasheet-defined register only)
+#
+# Datasheet TAS5805M (SLASEH5A) Section 9.6.1.15, Table 21:
+#   DIG_VOL_CTL register offset 0x4C, reset value 0x30 = 0.0 dB
+#   0.5 dB per LSB: 0x2F=+0.5dB ... 0x00=+24.0dB, 0x31=-0.5dB ... 0xFE=-103dB
+# This script writes ONLY register 0x4C in book 0 / page 0.
+# It never touches DSP RAM, book/page switches, EQ coefficients or protection regs.
+# Any write is volatile: TAS5805 reinit/reboot restores the stock value 0x30.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+. /usr/bin/tas_lock
+[ -f /usr/libexec/webui/conf_atomic.sh ] && . /usr/libexec/webui/conf_atomic.sh
+
+CONF=/data/webui/audio_gain.conf
+TAS=/sys/devices/i2c-2/2-002c
+BUS=2
+ADDR=0x2c
+REG=0x4c
+# v6.5: default +4 dB (0x28) paired with stock EQ + balanced limiter
+# (limiter threshold scales down by gain_db, see tas_limiter). History:
+# v5r had restored 0 dB because +4 dB on the stock 70 Hz boost clipped at
+# high volume without the limiter compensation; user can change in Web UI.
+DEFAULT_DB=4
+MAX_DB=8
+
+normalize_db() {
+  _v="$1"
+  case "$_v" in ''|*[!0-9]*) return 1 ;; esac
+  _v=$(printf '%s' "$_v" | sed 's/^0*//')
+  [ -z "$_v" ] && _v=0
+  [ "$_v" -gt "$MAX_DB" ] && return 1
+  printf '%s' "$_v"
+}
+
+gain_db_get() {
+  _db=""
+  if [ -f "$CONF" ]; then
+    _db=$(sed -n 's/^[[:space:]]*db[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$CONF" | head -1)
+  fi
+  _db=$(normalize_db "$_db" 2>/dev/null) || _db=$DEFAULT_DB
+  printf '%s' "$_db"
+}
+
+gain_reg_want() {
+  _db=$(gain_db_get)
+  printf '0x%02x' $((48 - 2 * _db))
+}
+
+gain_actual() {
+  [ -e "$TAS" ] || return 1
+  tas_lock_acquire || return $?
+  # v6: DIG_VOL_CTL is Book0/Page0 only; never assume the page left
+  # behind by limiter (Book 0x8C) / EQ (Book 0xAA) writers.
+  tas_book0_page0 || return 1
+  # busybox tr does NOT support POSIX classes; tr -d '[:space:]' deletes
+  # literal chars s,p,a,c,e so hex 0x2c became 0x2 and verify failed.
+  _a=$(i2cget -f -y "$BUS" "$ADDR" "$REG" 2>/dev/null) || return 1
+  printf '%s' "$_a"
+}
+
+gain_apply() {
+  [ -e "$TAS" ] || return 1
+  tas_lock_acquire || return $?
+  tas_book0_page0 || return 1
+  _want=$(gain_reg_want)
+  _cur=$(gain_actual)
+  if [ "$_cur" != "$_want" ]; then
+    i2cset -f -y "$BUS" "$ADDR" "$REG" "$_want" 2>/dev/null || return 1
+    # give TAS5805 a moment to latch DIG_VOL_CTL
+    sleep 0.05 2>/dev/null || true
+    _rb=$(gain_actual)
+    if [ "$_rb" != "$_want" ]; then
+      sleep 0.05 2>/dev/null || true
+      _rb=$(gain_actual)
+    fi
+    [ "$_rb" = "$_want" ] || return 1
+  fi
+  return 0
+}
+
+# v5t: DIG_VOL_CTL (0x4C) is AFTER the AGL limiter in the DSP flow, so the
+# limiter threshold must track the output gain (tas_limiter scales its
+# threshold by 10^(-db/20)). Re-apply the limiter whenever gain changes.
+limiter_sync() {
+  # threshold must track gain; if the limiter re-apply fails the pair
+  # is inconsistent, so propagate instead of reporting fake success
+  # (tas_guard would heal it within a minute, but the caller/UI must
+  # not claim the new gain+threshold pair is already in the chip).
+  [ -x /usr/bin/tas_limiter ] || return 1
+  /usr/bin/tas_limiter apply >/dev/null 2>&1
+}
+
+case "${1:-status}" in
+  apply)
+    gain_apply || exit $?
+    limiter_sync || exit 1
+    ;;
+  getdb)
+    gain_db_get; echo
+    ;;
+  getreg)
+    gain_reg_want; echo
+    ;;
+  actual)
+    gain_actual || { echo "unavailable"; exit 1; }
+    echo
+    ;;
+  set)
+    _v=$(normalize_db "${2:-}") || { echo "invalid db (0-$MAX_DB)" >&2; exit 2; }
+    mkdir -p /data/webui 2>/dev/null
+    # Lock before persisting (see tas_eq set): busy = exit 75 with
+    # CONF and chip both unchanged.
+    tas_lock_acquire || exit $?
+    printf 'db=%s\n' "$_v" | atomic_write_file "$CONF" || exit 1
+    gain_apply || exit 1
+    limiter_sync || exit 1
+    echo "$_v"
+    ;;
+  status)
+    _db=$(gain_db_get)
+    _want=$(gain_reg_want)
+    _act=$(gain_actual 2>/dev/null)
+    [ -z "$_act" ] && _act=unavailable
+    if [ -e "$TAS" ]; then _hw=1; else _hw=0; fi
+    echo "db=$_db reg=$_want actual=$_act hw=$_hw"
+    ;;
+  *)
+    echo "usage: $0 {apply|status|getdb|getreg|actual|set <0-$MAX_DB>}" >&2
+    exit 2
+    ;;
+esac

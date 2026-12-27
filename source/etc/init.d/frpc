@@ -1,0 +1,153 @@
+#!/bin/sh /etc/rc.common
+# LX06 v6.3 AFRP: frpc (FRP client) under procd.
+#   Config dir /data/frp (existing takeover) or /data/webui/frp,
+#   resolved by /usr/libexec/webui/frp_lib.sh.
+#   boot(): only starts when autostart=1 (and enabled=1) in frp.conf;
+#   a pre-existing /data/frp setup without frp.conf counts as
+#   autostart (continuity), but never double-starts a running frpc
+#   (e.g. one launched by the user's own start.sh).
+#   Manual `start` ignores autostart (WebUI start button).
+#   stop: procd instance + any matched external frpc (takeover).
+START=99
+USE_PROCD=1
+
+FRP_LIB=/usr/libexec/webui/frp_lib.sh
+
+frp_init_load() {
+  [ -f "$FRP_LIB" ] || return 1
+  . "$FRP_LIB"
+  frp_load
+}
+
+boot() {
+  # First boot after flash / wiped /data: seed the baked-in preset
+  # (server/ports/proxy/auth) so frpc autostarts with no Web filling.
+  if [ -f "$FRP_LIB" ]; then
+    . "$FRP_LIB"
+    frp_seed_preset
+  fi
+  if frp_init_load; then
+    if [ "$FRP_AUTOSTART" = "1" ] && [ "$FRP_ENABLED" = "1" ]; then
+      start "$@"
+    else
+      logger -t frpc "autostart off (enabled=$FRP_ENABLED autostart=$FRP_AUTOSTART), not starting" 2>/dev/null
+    fi
+  fi
+}
+
+start_service() {
+  # Explicit start = user intent; clear the maintain inhibit.
+  # (restart = stop+start, so this also un-inhibits after restart.)
+  rm -f /tmp/frpc_inhibit 2>/dev/null
+  frp_init_load || return 0
+  # Self-heal incomplete first-boot state on every (re)start, not
+  # only at boot: a transient seed failure at S99 (e.g. /data not
+  # ready/full) or a conf whose generated toml was lost must not
+  # strand the tunnel until reboot -- maintain restarts land here.
+  # frp_seed_preset still respects the seed marker (user deletion),
+  # and toml regeneration only happens for managed frp.conf.
+  if [ "$FRP_CONFIG_SOURCE" = "preset" ]; then
+    frp_seed_preset
+    frp_load
+  fi
+  if [ "$FRP_CONFIG_SOURCE" = "frp_conf" ] && [ ! -f "$FRP_TOML" ]; then
+    # Only when the generated toml is missing: a hand-edited toml
+    # beside a managed conf is not overwritten on every start.
+    if ! frp_validate 1; then
+      logger -t frpc "config invalid, not starting: $FRP_ERR" 2>/dev/null
+      return 0
+    fi
+    if ! frp_regenerate; then
+      logger -t frpc "toml regenerate failed, not starting: $FRP_ERR" 2>/dev/null
+      return 0
+    fi
+  fi
+  frp_resolve_binary
+  if [ "$FRP_BIN_STATUS" != "ok" ]; then
+    logger -t frpc "binary $FRP_BIN_STATUS, not starting" 2>/dev/null
+    return 0
+  fi
+  if [ ! -f "$FRP_TOML" ]; then
+    logger -t frpc "no config $FRP_TOML, not starting" 2>/dev/null
+    return 0
+  fi
+  _fis_pid=$(frp_ours_pid)
+  if [ -z "$_fis_pid" ] && [ -n "$(frp_running_pid)" ]; then
+    # A foreign frpc (other config) is running: do not kill it and do
+    # not silently pretend ours started; log loudly and stay down.
+    logger -t frpc "foreign frpc running (pid $(frp_running_pid)), not starting ours" 2>/dev/null
+    return 0
+  fi
+  if [ -n "$_fis_pid" ]; then
+    # Takeover, not double-start: procd restart is async, so the old
+    # frpc may still be dying when start runs; returning here left NO
+    # frpc at all (2026-12-24 tunnel outage). Kill the external
+    # start.sh retry loop + matched frpc, wait for exit, then start
+    # the procd-managed instance.
+    logger -t frpc "taking over running frpc (pid $_fis_pid)" 2>/dev/null
+    for _fis_p in /proc/[0-9]*/cmdline; do
+      if { tr '\0' ' ' < "$_fis_p"; } 2>/dev/null | grep -q 'frp/start.sh'; then
+        kill "$(echo "$_fis_p" | cut -d/ -f3)" 2>/dev/null
+      fi
+    done
+    frp_kill_matched
+    _fis_i=0
+    while [ "$_fis_i" -lt 20 ] && frp_ours_pid >/dev/null 2>&1; do
+      sleep 1; _fis_i=$((_fis_i+1))
+    done
+    if frp_ours_pid >/dev/null 2>&1; then
+      logger -t frpc "old frpc still running after takeover wait, not double-starting" 2>/dev/null
+      return 0
+    fi
+  fi
+  mkdir -p "$FRP_DIR_RESOLVED" 2>/dev/null
+  # Single-source wrapper: /usr/bin/frpc_run (dns_ready/clock_ready)
+  # waits for route+DNS+clock
+  # and retries with backoff (boot race: frpc resolving serverAddr
+  # before DNS/clock ready exits immediately, procd respawn cap then
+  # abandons it). No generated copy here -- one logic, one file.
+  _fis_wrap=/usr/bin/frpc_run
+  [ -x "$_fis_wrap" ] || _fis_wrap=""
+  procd_open_instance frpc
+  # Wrapper diagnostics always append to the frpc log (frpc itself
+  # also logs there via [log] to= when configured; interleaving is
+  # fine and a silent wrapper is undebuggable from the Web page).
+  : >> "$FRP_LOG_DEFAULT" 2>/dev/null
+  if [ -n "$_fis_wrap" ]; then
+    procd_set_param command /bin/sh -c "exec /bin/sh \"\$0\" \"\$1\" \"\$2\" >>\"$FRP_LOG_DEFAULT\" 2>&1" "$_fis_wrap" "$FRP_BIN" "$FRP_TOML"
+  else
+    procd_set_param command /bin/sh -c "exec \"\$0\" -c \"\$1\" >>\"$FRP_LOG_DEFAULT\" 2>&1" "$FRP_BIN" "$FRP_TOML"
+  fi
+  procd_set_param stdout 0
+  procd_set_param stderr 0
+  # respawn: wrapper already retries internally; procd as last resort
+  procd_set_param respawn 3600 5 0
+  procd_set_param pidfile "$FRP_PIDFILE"
+  procd_set_param term_timeout 5
+  procd_close_instance
+}
+
+stop_service() {
+  # Maintain daemon must not resurrect a stopped frpc (Web stop sets
+  # this too; direct SSH stop must behave the same). /tmp = reboot
+  # clears it, autostart unaffected. restart clears it in start.
+  # Uptime stamp (monotonic): see frp_lib frp_inhibit_stamp.
+  if frp_init_load; then
+    frp_inhibit_stamp
+  else
+    cut -d. -f1 /proc/uptime 2>/dev/null > /tmp/frpc_inhibit 2>/dev/null || \
+      : > /tmp/frpc_inhibit 2>/dev/null
+  fi
+  # Kill a matched external frpc (start.sh takeover) as well;
+  # procd terminates its own instance via the normal stop path,
+  # and the WebUI polls + re-kills if a respawn races us.
+  if frp_init_load; then
+    for _fss_p in /proc/[0-9]*/cmdline; do
+      if { tr '\0' ' ' < "$_fss_p"; } 2>/dev/null | grep -q 'frp/start.sh'; then
+        kill "$(echo "$_fss_p" | cut -d/ -f3)" 2>/dev/null
+      fi
+    done
+    frp_kill_matched
+  fi
+  return 0
+}

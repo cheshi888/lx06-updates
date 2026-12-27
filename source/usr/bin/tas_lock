@@ -1,0 +1,95 @@
+#!/bin/sh
+# LX06 v6: global re-entrant I2C lock for TAS5805M (bus 2, addr 0x2c).
+#
+# Why: tas_limiter (Book 0x8C), tas_eq/taseq (Book 0xAA), audio_gain
+# (Book 0) and dts_ctl all drive the same chip's Book/Page registers.
+# Without mutual exclusion a limiter word can land in Book 0 and
+# overwrite DSP_MISC 0x66 etc. Every i2cget/i2cset (and taseq run)
+# must happen inside this lock: select page -> write -> readback ->
+# restore Book0/Page0 is one critical section.
+#
+# Re-entrancy: nested call chains exist (dts_ctl -> tas_eq ->
+# audio_gain -> tas_limiter). flock is per-fd, so a child process
+# flocking the same file would self-deadlock. The holder exports
+# TAS_LOCK_HELD=1; children inherit it and skip re-acquiring, which
+# is sound because the parent holds the lock and waits for the child.
+#
+# Usage as library:  . /usr/bin/tas_lock; tas_lock_acquire || exit 1
+# Usage as wrapper:  tas_lock <command> [args...]
+# Lock is released automatically when the holding process exits
+# (fd 9 closes). Timeout -> return 75 (EX_TEMPFAIL, "busy, retry")
+# plus a "tas_lock: timeout" line on stderr, so callers can tell a
+# busy chip apart from a broken one; never fake success. Wait budget
+# is TAS_LOCK_WAIT_TENTHS (default 50 = 5s; WebUI write handlers
+# raise it to 100 so a queued setting usually lands instead of
+# erroring, status reads lower it to 30 so polling stays snappy).
+
+TAS_LOCK_FILE="${TAS_LOCK_FILE:-/tmp/tas_i2c.lock}"
+TAS_BUS=2
+TAS_ADDR=0x2c
+
+tas_lock_acquire() {
+  [ "${TAS_LOCK_HELD:-0}" = "1" ] && return 0
+  # NOTE: "exec 9>file 2>/dev/null" would permanently redirect the
+  # caller's stderr to /dev/null (exec redirections persist), which
+  # swallowed the timeout marker below. Pre-create in a subshell,
+  # then open fd 9 without touching stderr.
+  ( : >>"$TAS_LOCK_FILE" ) 2>/dev/null || return 1
+  exec 9>>"$TAS_LOCK_FILE" || return 1
+  _tl_max="${TAS_LOCK_WAIT_TENTHS:-50}"
+  case "$_tl_max" in ''|*[!0-9]*) _tl_max=50 ;; esac
+  [ "$_tl_max" -lt 1 ] && _tl_max=1
+  [ "$_tl_max" -gt 300 ] && _tl_max=300
+  _tl_n=0
+  while ! flock -n 9 2>/dev/null; do
+    _tl_n=$((_tl_n + 1))
+    if [ "$_tl_n" -ge "$_tl_max" ]; then
+      exec 9>&-
+      echo "tas_lock: timeout waiting for I2C lock" >&2
+      return 75
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  TAS_LOCK_HELD=1
+  TAS_LOCK_OWNER=$$
+  export TAS_LOCK_HELD TAS_LOCK_OWNER
+  return 0
+}
+
+tas_lock_release() {
+  [ "${TAS_LOCK_HELD:-0}" = "1" ] || return 0
+  [ "${TAS_LOCK_OWNER:-}" = "$$" ] || return 0
+  flock -u 9 2>/dev/null
+  exec 9>&-
+  TAS_LOCK_HELD=0
+  export TAS_LOCK_HELD
+  return 0
+}
+
+# Select Book/Page. Caller MUST hold the lock.
+tas_select_page() {
+  # $1 = book, $2 = page
+  i2cset -f -y "$TAS_BUS" "$TAS_ADDR" 0x00 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y "$TAS_BUS" "$TAS_ADDR" 0x7f "$1" >/dev/null 2>&1 || return 1
+  i2cset -f -y "$TAS_BUS" "$TAS_ADDR" 0x00 "$2" >/dev/null 2>&1 || return 1
+  return 0
+}
+
+tas_book0_page0() {
+  tas_select_page 0x00 0x00
+}
+
+# Read DSP_MISC 0x66 (Book0/Page0). Caller MUST hold the lock.
+tas_read_066() {
+  tas_book0_page0 || return 1
+  i2cget -f -y "$TAS_BUS" "$TAS_ADDR" 0x66 2>/dev/null
+}
+
+if [ "${0##*/}" = "tas_lock" ]; then
+  [ $# -ge 1 ] || { echo "usage: tas_lock <command> [args...]" >&2; exit 2; }
+  tas_lock_acquire || exit $?
+  "$@"
+  _tl_rc=$?
+  tas_lock_release
+  exit $_tl_rc
+fi

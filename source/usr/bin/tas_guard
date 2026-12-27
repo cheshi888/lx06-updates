@@ -1,0 +1,125 @@
+#!/bin/sh
+# LX06 v6: TAS5805 state guard — cron every minute, compare first.
+#
+# Replaces the v5 cron pair (audio_gain apply + tas_limiter apply
+# every minute = at least two full register rewrites/min, racing
+# WebUI operations). Guard reads back 0x66 / limiter / gain under
+# the I2C lock; consistent state = ZERO writes. On mismatch it
+# restores inside the lock, verifies by readback, logs, and backs
+# off if something keeps rewriting 0x66 (OEM DTS stack): at most
+# 3 EQ restores per 5 minutes, then it reports instead of fighting.
+#
+# DTS semantics: when DTS is OFF, DSP_MISC must be 0x84 (EQ/DRC
+# active). When DTS is ON the OEM stack may set bypass (0x6f) so
+# the DTS plug-in owns tone — guard does not fight that; it only
+# checks limiter/gain then.
+# usage: tas_guard [check|status]
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+. /usr/bin/tas_lock
+DTS_CONF=/data/webui/dts.conf
+STATE=/tmp/tas_guard.state
+LOG_TAG=tas_guard
+
+log() { logger -t "$LOG_TAG" "$1" 2>/dev/null; }
+
+dts_enabled() {
+  _slave=$(sed -n '1,12p' /etc/asound.conf 2>/dev/null | grep -m1 'slave.pcm' | grep -oE 'dtsaudio|dmixer')
+  [ "$_slave" = "dtsaudio" ] && { echo 1; return; }
+  [ "$_slave" = "dmixer" ] && { echo 0; return; }
+  grep -q '^enabled=1' "$DTS_CONF" 2>/dev/null && echo 1 || echo 0
+}
+
+state_get() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | head -1; }
+state_set() {
+  _tmp="$STATE.tmp.$$"
+  { [ -f "$STATE" ] && grep -v "^$1=" "$STATE" 2>/dev/null; printf '%s=%s\n' "$1" "$2"; } > "$_tmp" 2>/dev/null \
+    && mv -f "$_tmp" "$STATE" 2>/dev/null
+}
+
+# backoff: returns 0 if restore allowed now
+restore_allowed() {
+  _now=$(date +%s 2>/dev/null); [ -n "$_now" ] || return 0
+  _win=$(state_get restore_window); case "$_win" in ''|*[!0-9]*) _win=0 ;; esac
+  _cnt=$(state_get restore_count); case "$_cnt" in ''|*[!0-9]*) _cnt=0 ;; esac
+  if [ $((_now - _win)) -ge 300 ]; then
+    state_set restore_window "$_now"
+    state_set restore_count 0
+    return 0
+  fi
+  [ "$_cnt" -lt 3 ]
+}
+restore_done() {
+  _cnt=$(state_get restore_count); case "$_cnt" in ''|*[!0-9]*) _cnt=0 ;; esac
+  state_set restore_count $((_cnt + 1))
+  _tot=$(state_get restore_total); case "$_tot" in ''|*[!0-9]*) _tot=0 ;; esac
+  state_set restore_total $((_tot + 1))
+  state_set last_restore "$(date +%s 2>/dev/null)"
+}
+
+check() {
+  [ -e /sys/devices/i2c-2/2-002c ] || { log "TAS5805 not present, skip"; return 0; }
+  tas_lock_acquire || { log "I2C lock timeout, will retry next minute"; return 1; }
+  _dts=$(dts_enabled)
+  _066=$(tas_read_066)
+  _bad=0
+
+  # 1) EQ guard (DTS off only): 0x66 bypass AND coefficient ownership
+  # (custom/loudness/base). Checking 0x66 alone missed OEM rewrites of
+  # the Book 0xAA coefficients that left 0x66=0x84.
+  _eq_bad=0
+  if [ "$_dts" = "0" ]; then
+    [ "$_066" != "0x84" ] && _eq_bad=1
+    [ "$_eq_bad" = "0" ] && { /usr/bin/tas_eq verify >/dev/null 2>&1 || _eq_bad=1; }
+  fi
+  if [ "$_eq_bad" = "1" ]; then
+    if restore_allowed; then
+      log "EQ state bad (0x66=$_066) with DTS off, restoring EQ owner"
+      if /usr/bin/tas_eq apply >/dev/null 2>&1; then
+        restore_done
+        _066=$(tas_read_066)
+        [ "$_066" = "0x84" ] || { log "EQ restore readback still $_066"; _bad=1; }
+        /usr/bin/tas_eq verify >/dev/null 2>&1 || { log "EQ coefficients still mismatched after restore"; _bad=1; }
+      else
+        log "tas_eq apply failed during guard restore"
+        _bad=1
+      fi
+    else
+      log "EQ state (0x66=$_066) rewritten repeatedly, backing off (restore_total=$(state_get restore_total))"
+      state_set backoff 1
+    fi
+  fi
+
+  # 2) limiter + gain: status compare, write only on mismatch.
+  #    (status exits non-zero on mismatch; both run inside our lock
+  #    via TAS_LOCK_HELD inheritance)
+  if ! /usr/bin/tas_limiter status >/dev/null 2>&1; then
+    log "limiter mismatch, re-applying"
+    /usr/bin/tas_limiter apply >/dev/null 2>&1 || _bad=1
+    /usr/bin/tas_limiter status >/dev/null 2>&1 || { log "limiter still mismatched after apply"; _bad=1; }
+  fi
+  _gain_want=$(/usr/bin/audio_gain getreg 2>/dev/null)
+  _gain_act=$(/usr/bin/audio_gain actual 2>/dev/null)
+  if [ -n "$_gain_want" ] && [ "$_gain_act" != "$_gain_want" ]; then
+    log "gain mismatch want=$_gain_want actual=$_gain_act, re-applying"
+    /usr/bin/audio_gain apply >/dev/null 2>&1 || _bad=1
+  fi
+
+  state_set last_check "$(date +%s 2>/dev/null)"
+  state_set last_066 "${_066:-unknown}"
+  state_set last_dts "$_dts"
+  tas_lock_release
+  return $_bad
+}
+
+case "${1:-check}" in
+  check) check; exit $? ;;
+  status)
+    printf 'last_check=%s\nlast_066=%s\nlast_dts=%s\nrestore_total=%s\nrestore_count=%s\nbackoff=%s\n' \
+      "$(state_get last_check)" "$(state_get last_066)" "$(state_get last_dts)" \
+      "$(state_get restore_total)" "$(state_get restore_count)" "$(state_get backoff)"
+    ;;
+  *) echo "usage: $0 [check|status]" >&2; exit 2 ;;
+esac

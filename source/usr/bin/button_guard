@@ -1,0 +1,107 @@
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+. /usr/libexec/webui/features_lib.sh
+
+DEV="${FEAT_INPUT_DEV:-/dev/input/event0}"
+GETEVENT="${FEAT_GETEVENT:-/usr/bin/getevent}"
+
+blog() { logger -t button_guard "$1" 2>/dev/null; }
+
+run_action() { # <action> <gesture>
+  case "$1" in
+    none|'') ;;
+    ir_scene:*)
+      _scene="${1#ir_scene:}"
+      blog "$2 -> ir_scene $_scene"
+      ( feat_ir_run_worker "$_scene" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+      ;;
+    toggle_source)
+      blog "$2 -> toggle_source (play/pause)"
+      timeout -s KILL -t 4 ubus call mediaplayer player_play_operation \
+        '{"action":"toggle","media":"common"}' >/dev/null 2>&1
+      ;;
+    voice_note)
+      blog "$2 -> voice_note"
+      mkdir -p "$FEAT_DIR/voice_notes" 2>/dev/null
+      timeout -s KILL -t 6 ubus call mibrain text_to_speech \
+        '{"text":"开始录制语音留言，十秒","save":0}' >/dev/null 2>&1
+      _f="$FEAT_DIR/voice_notes/note_$(date '+%Y%m%d_%H%M%S' 2>/dev/null).wav"
+      if command -v arecord >/dev/null 2>&1; then
+        timeout -t 15 arecord -q -d 10 -f S16_LE -r 16000 -c 1 "$_f" >/dev/null 2>&1 \
+          && blog "voice_note saved $_f" || blog "voice_note record failed"
+      else
+        blog "voice_note: arecord not available"
+      fi
+      ;;
+    *) blog "unknown action: $1" ;;
+  esac
+}
+
+case "${1:-daemon}" in
+  status)
+    [ -f "$FEAT_DIR/button_enabled" ] && echo "enabled=1" || echo "enabled=0"
+    feat_guard_pid button >/dev/null && echo "running=1" || echo "running=0"
+    [ -e "$DEV" ] && echo "device=1" || echo "device=0"
+    exit 0 ;;
+  daemon) ;;
+  *) echo "usage: $0 {daemon|status}" >&2; exit 2 ;;
+esac
+
+[ -f "$FEAT_DIR/button_enabled" ] || exit 0
+[ -x "$GETEVENT" ] || { blog "getevent not found"; exit 1; }
+[ -e "$DEV" ] || { blog "input device $DEV not found"; exit 1; }
+exec 6>"$FEAT_TMP/button_guard.lock" 2>/dev/null || exit 1
+flock -n 6 2>/dev/null || exit 0
+printf '%s\n' "$$" > "$FEAT_TMP/button_guard.pid" 2>/dev/null
+
+FIFO="$FEAT_TMP/button_guard.fifo"
+rm -f "$FIFO" 2>/dev/null; mkfifo "$FIFO" 2>/dev/null || exit 1
+(
+  exec 6>&-
+  "$GETEVENT" -lt "$DEV" > "$FIFO" 2>/dev/null &
+  _ge=$!
+  trap 'kill $_ge 2>/dev/null; exit 0' TERM INT
+  _down_key=""; _down_ms=0; _last_up_key=""; _last_up_ms=0
+  while read -r _line; do
+    case "$_line" in *EV_KEY*) ;; *) continue ;; esac
+    _ts=$(printf '%s' "$_line" | sed -n 's/.*\[[[:space:]]*\([0-9]*\)\.\([0-9]*\)\].*/\1 \2/p')
+    _sec=$(printf '%s' "$_ts" | awk '{print $1}')
+    _usec=$(printf '%s' "$_ts" | awk '{print substr($2 "000000", 1, 6)}')
+    case "$_sec" in ''|*[!0-9]*) continue ;; esac
+    _ms=$(( _sec * 1000 + ${_usec:-0} / 1000 ))
+    _key=$(printf '%s' "$_line" | awk '{for(i=1;i<=NF;i++) if($i ~ /^KEY_/) print $i}' | head -1)
+    [ -n "$_key" ] || continue
+    case "$_line" in
+      *' DOWN')
+        if [ "$_key" = "$_last_up_key" ] && [ $((_ms - _last_up_ms)) -lt 400 ] && [ $((_ms - _last_up_ms)) -ge 0 ]; then
+          run_action "$(feat_kv_get "$FEAT_BUTTONS_CONF" double_click none)" "double_click $_key"
+          _last_up_key=""; _down_key=""
+        else
+          _down_key="$_key"; _down_ms="$_ms"
+        fi
+        ;;
+      *' UP')
+        if [ "$_key" = "$_down_key" ]; then
+          _dur=$((_ms - _down_ms))
+          if [ "$_dur" -ge 800 ]; then
+            run_action "$(feat_kv_get "$FEAT_BUTTONS_CONF" long_press none)" "long_press $_key ${_dur}ms"
+            _last_up_key=""
+          else
+            _last_up_key="$_key"; _last_up_ms="$_ms"
+          fi
+          _down_key=""
+        fi
+        ;;
+    esac
+  done < "$FIFO"
+) &
+_parser=$!
+trap 'kill $_parser 2>/dev/null; rm -f "$FEAT_TMP/button_guard.pid" "$FIFO"; exit 0' TERM INT
+blog "button_guard started on $DEV"
+while [ -f "$FEAT_DIR/button_enabled" ] && kill -0 "$_parser" 2>/dev/null; do
+  sleep 2 6>&-
+done
+kill "$_parser" 2>/dev/null
+rm -f "$FEAT_TMP/button_guard.pid" "$FIFO" 2>/dev/null
+blog "button_guard stopped"

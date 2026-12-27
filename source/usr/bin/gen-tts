@@ -1,0 +1,3 @@
+#!/bin/sh
+
+timeout -s KILL -t 12 ubus call mibrain text_to_speech "{\"text\":\"$*\",\"save\":1}"

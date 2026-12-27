@@ -1,0 +1,321 @@
+#!/bin/sh
+# LX06 TAS5805M adaptive limiter (AGL) - v5s/v5t
+#
+# Problem (measured on real hardware with the chip's Level Meter, Book 0x78/0x02):
+#   Xiaomi stock BL2 writes AGL Threshold = 0x077DEAEA (0.0585 as a raw
+#   1.31 value; the AGL compares in the energy domain, so do not read
+#   it as a plain -24.6 dBFS amplitude ceiling -- the -30 dBFS figure
+#   in older notes was the measured engagement point, not the format)
+#   with AGL enabled and a very fast attack (0x002A5349). From ~77% volume upwards
+#   the output stops following the volume control: 82%/88%/94% all pin at
+#   0x46xxxxxx (~-5.1 dB), 100% even drops to 0x43xxxxxx. The AGL keeps
+#   engaging/disengaging -> audible pumping, "broken" tone and no headroom left
+#   for the stock 70 Hz +7/+9/+11 dB loudness EQ. That is the distortion.
+#
+# v5t fixes found by real-device verification of v5s:
+#   1) DIG_VOL_CTL (0x4C) sits AFTER the AGL in the DSP flow. v5s left the AGL
+#      threshold fixed at 0x40000000, so adding +2/+4/+6 dB output gain pushed
+#      the already-limited signal past full scale again and clipped it
+#      (1 kHz +6 dB: 160k clipped samples, THD -13 dB).
+#      The AGL threshold must therefore track the output gain:
+#        threshold_eff = base_threshold * 10^(-gain_db/20)
+#      so the output ceiling stays the same for every gain setting.
+#   2) Attack 0x000369D0 (TI default) is too slow for the stock 70 Hz +9 dB
+#      bass EQ: the first cycles overshoot. Attack 0x01000000 with the TI
+#      energy constant 0x051EB852 was verified on device as the fastest attack
+#      that stays stable at all tested frequencies (0x02000000 becomes unstable
+#      at 400/5000/12000 Hz, 0x03000000+ clips at 1 kHz).
+#   3) Threshold base 0x07800000 at 0 dB gain yields a peak ceiling near
+#      -1 dBFS; it is scaled by 10^(-gain/20) for +1..+8 dB.
+#
+# Registers (TAS5805M Process Flow 3, Book 0x8C / page 0x2C):
+#   0x5C Release Rate, 0x60 Attack Rate, 0x64 Threshold (1.31),
+#   0x68 AGL Enable, 0x6C Softening Filter Alpha (1.31)
+# All writes are volatile (reg_reconfig / reboot restores BL2 defaults), so this
+# tool is re-applied by /etc/init.d/tas_limiter, cron and dts_ctl.sh.
+#
+# Usage: tas_limiter {apply|status|get|set <key> <value>|preset <name>}
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+. /usr/bin/tas_lock
+[ -f /usr/libexec/webui/conf_atomic.sh ] && . /usr/libexec/webui/conf_atomic.sh
+
+CONF=/data/webui/tas_limiter.conf
+GAIN_CONF=/data/webui/audio_gain.conf
+BUS=2
+ADDR=0x2c
+REG_REL=0x5c
+REG_ATK=0x60
+REG_THR=0x64
+REG_EN=0x68
+REG_ALP=0x6c
+
+# v5t tuned values (verified on device, stock 70Hz +9dB EQ active)
+D_BASE=07800000
+D_ATK=01800000
+D_REL=00005762
+D_ALP=051EB852
+D_EN=1
+# alternate presets, expressed as base threshold at 0 dB gain (scaled by gain)
+L_BASE=09000000
+P_BASE=05000000
+# stock values, for "stock" preset / rollback (autogain=0 -> exact stock regs)
+S_THR=077deaea
+S_ATK=002a5349
+S_REL=0000aec3
+S_ALP=04c1ff93
+ENABLE_ON=c0000000
+ENABLE_OFF=40000000
+
+migrate_conf() {
+  # v5s conf had no base_threshold key; upgrade once to the v5t defaults.
+  # Caller MUST hold the TAS lock: this rewrites the whole conf, and an
+  # unlocked run (the old code migrated on every get/status) could race
+  # a preset change and resurrect balanced over the user's new preset.
+  # One atomic merge, preserving any v5s attack/release/alpha/enabled.
+  [ -f "$CONF" ] || return 0
+  grep -q '^base_threshold=' "$CONF" 2>/dev/null && return 0
+  _en=$(conf_get enabled "$D_EN")
+  _atk=$(norm_hex "$(conf_get attack "$D_ATK")") || _atk=$D_ATK
+  _rel=$(norm_hex "$(conf_get release "$D_REL")") || _rel=$D_REL
+  _alp=$(norm_hex "$(conf_get alpha "$D_ALP")") || _alp=$D_ALP
+  printf 'preset=balanced\nbase_threshold=%s\nthreshold=%s\nattack=%s\nrelease=%s\nalpha=%s\nautogain=1\nenabled=%s\n' \
+    "$D_BASE" "$D_BASE" "$_atk" "$_rel" "$_alp" "$_en" | conf_merge_atomic "$CONF"
+}
+
+norm_hex() {
+  _v=$(printf '%s' "$1" | tr 'A-F' 'a-f' | tr -d ' \r\n')
+  case "$_v" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#_v}" -gt 8 ] && return 1
+  while [ "${#_v}" -lt 8 ]; do _v="0$_v"; done
+  printf '%s' "$_v"
+}
+
+conf_get() {
+  _k="$1"; _d="$2"; _v=""
+  [ -f "$CONF" ] && _v=$(sed -n "s/^$_k=\(.*\)$/\1/p" "$CONF" | head -1)
+  _v=$(printf '%s' "$_v" | tr -d ' \r\n')
+  [ -n "$_v" ] && printf '%s' "$_v" || printf '%s' "$_d"
+}
+
+conf_set() {
+  conf_set_atomic "$CONF" "$1" "$2"
+}
+
+gain_db_get() {
+  _d=""
+  [ -f "$GAIN_CONF" ] && _d=$(sed -n 's/^[[:space:]]*db[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$GAIN_CONF" | head -1)
+  # No conf yet: audio_gain defaults to +4 dB, so the limiter must
+  # compensate for +4 too (was 0, leaving the threshold 4 dB too high
+  # on a fresh boot until the user touched the gain setting)
+  case "$_d" in ''|*[!0-9]*) _d=4 ;; esac
+  [ "$_d" -gt 8 ] && _d=8
+  printf '%s' "$_d"
+}
+
+# fixed point 10^(-db/20) * 1e9 (ash arithmetic is 64-bit on device;
+# 1e6 truncation put the threshold ~0x2b below the exact value)
+gain_factor() {
+  case "$1" in
+    0) echo 1000000000 ;; 1) echo 891250938 ;; 2) echo 794328235 ;; 3) echo 707945784 ;;
+    4) echo 630957344 ;; 5) echo 562341325 ;; 6) echo 501187234 ;; 7) echo 446683592 ;;
+    8) echo 398107171 ;; *) echo 1000000000 ;;
+  esac
+}
+
+scale_thr() {
+  _b=$((0x$1)); _f=$(gain_factor "$2")
+  # 1.31 threshold must stay < 1.0; also keeps _b*_f inside int64
+  [ "$_b" -gt 2147483647 ] && _b=2147483647
+  _r=$(( (_b * _f + 500000000) / 1000000000 ))
+  [ "$_r" -gt 2147483647 ] && _r=2147483647
+  [ "$_r" -lt 1 ] && _r=1
+  printf '%08x' "$_r"
+}
+
+get_autogain() { _v=$(conf_get autogain 1); [ "$_v" = "0" ] && echo 0 || echo 1; }
+get_base()     { _v=$(norm_hex "$(conf_get base_threshold "$D_BASE")") || _v=$D_BASE; printf '%s' "$_v"; }
+get_preset() {
+  _v=$(conf_get preset "")
+  case "$_v" in
+    balanced|loud|protective|stock|custom|off) printf '%s' "$_v" ;;
+    *) printf '%s' balanced ;;
+  esac
+}
+get_threshold() {
+  if [ "$(get_autogain)" = "1" ]; then
+    _eff=$(scale_thr "$(get_base)" "$(gain_db_get)")
+    printf '%s' "$_eff"
+  else
+    _v=$(norm_hex "$(conf_get threshold "$(get_base)")") || _v=$(get_base)
+    # 1.31 threshold must stay < 1.0 even for a hand-set conf value
+    [ $((0x$_v)) -gt 2147483647 ] && _v=7fffffff
+    printf '%s' "$_v"
+  fi
+}
+get_attack()    { _v=$(norm_hex "$(conf_get attack "$D_ATK")")    || _v=$D_ATK; printf '%s' "$_v"; }
+get_release()   { _v=$(norm_hex "$(conf_get release "$D_REL")")   || _v=$D_REL; printf '%s' "$_v"; }
+get_alpha()     { _v=$(norm_hex "$(conf_get alpha "$D_ALP")")     || _v=$D_ALP; printf '%s' "$_v"; }
+get_enabled()   { _v=$(conf_get enabled "$D_EN"); [ "$_v" = "1" ] && echo 1 || echo 0; }
+
+select_page() {
+  i2cset -f -y "$BUS" "$ADDR" 0x00 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y "$BUS" "$ADDR" 0x7f 0x8c >/dev/null 2>&1 || return 1
+  i2cset -f -y "$BUS" "$ADDR" 0x00 0x2c >/dev/null 2>&1 || return 1
+}
+
+restore_book() {
+  i2cset -f -y "$BUS" "$ADDR" 0x00 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y "$BUS" "$ADDR" 0x7f 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y "$BUS" "$ADDR" 0x00 0x00 >/dev/null 2>&1 || return 1
+}
+
+read4() {
+  _r=$1; _v=0
+  for _i in 0 1 2 3; do
+    _a=$(printf '0x%02x' $((_r + _i)))
+    _b=$(i2cget -f -y "$BUS" "$ADDR" "$_a" 2>/dev/null)
+    _b=${_b#0x}
+    case "$_b" in ''|*[!0-9a-fA-F]*) return 1 ;; esac
+    [ "${#_b}" -gt 2 ] && return 1
+    _v=$(( (_v << 8) + 0x$_b ))
+  done
+  printf '%08x' "$_v"
+}
+
+# write4 <reg> <8-hex-digit value>
+# TAS5805M DSP coefficient RAM latches a 32-bit coefficient only after all
+# four consecutive bytes are written. Skipping "unchanged" bytes leaves a
+# partial word and shifts/garbles the coefficient (verified on hardware).
+# So: compare first (avoid needless writes), but always write the FULL word.
+write4() {
+  _r=$1; _h=$2
+  _cur=$(read4 "$_r") || return 1
+  [ "$_cur" = "$_h" ] && return 0
+  _try=0
+  while [ "$_try" -lt 3 ]; do
+    _try=$((_try + 1))
+    for _i in 0 1 2 3; do
+      _a=$(printf '0x%02x' $((_r + _i)))
+      _want=$(printf '%s' "$_h" | cut -c$((_i * 2 + 1))-$((_i * 2 + 2)))
+      i2cset -f -y "$BUS" "$ADDR" "$_a" "0x$_want" >/dev/null 2>&1 || return 1
+    done
+    # coefficient latch may take a moment; verify, retry the whole word
+    [ "$(read4 "$_r")" = "$_h" ] && return 0
+    sleep 0.05 2>/dev/null || true
+  done
+  return 1
+}
+
+apply_limiter() {
+  tas_lock_acquire || return $?
+  [ -e /sys/devices/i2c-2/2-002c ] || return 1
+  migrate_conf || return 1
+  _thr=$(get_threshold); _atk=$(get_attack); _rel=$(get_release)
+  _alp=$(get_alpha); _en=$(get_enabled)
+  [ "$_en" = "1" ] && _enf=$ENABLE_ON || _enf=$ENABLE_OFF
+  # Never write AGL words if Book/Page select failed: they would land
+  # in whatever book/page was left selected (e.g. Book0 DSP_MISC).
+  select_page || { restore_book; return 1; }
+  # Write every word even if one fails: a half-written AGL config is worse
+  # than a fully written one (and cron re-applies within a minute anyway).
+  _bad=0
+  write4 "$REG_THR" "$_thr" || _bad=1
+  write4 "$REG_ATK" "$_atk" || _bad=1
+  write4 "$REG_REL" "$_rel" || _bad=1
+  write4 "$REG_ALP" "$_alp" || _bad=1
+  write4 "$REG_EN"  "$_enf" || _bad=1
+  restore_book || _bad=1
+  return $_bad
+}
+
+status_limiter() {
+  tas_lock_acquire || return $?
+  _thr=$(get_threshold); _atk=$(get_attack); _rel=$(get_release)
+  _alp=$(get_alpha); _en=$(get_enabled)
+  [ "$_en" = "1" ] && _enf=$ENABLE_ON || _enf=$ENABLE_OFF
+  select_page || { restore_book; return 1; }
+  _r_thr=$(read4 "$REG_THR"); _r_atk=$(read4 "$REG_ATK")
+  _r_rel=$(read4 "$REG_REL"); _r_alp=$(read4 "$REG_ALP")
+  _r_en=$(read4 "$REG_EN")
+  restore_book
+  _ok=1
+  [ "$_r_thr" = "$_thr" ] || _ok=0
+  [ "$_r_atk" = "$_atk" ] || _ok=0
+  [ "$_r_rel" = "$_rel" ] || _ok=0
+  [ "$_r_alp" = "$_alp" ] || _ok=0
+  [ "$_r_en" = "$_enf" ] || _ok=0
+  if [ "$_ok" = "1" ]; then _st=verified; else _st=mismatch; fi
+  printf 'preset=%s gain_db=%s base=%s enabled=%s threshold=%s attack=%s release=%s alpha=%s hw_threshold=%s hw_attack=%s hw_release=%s hw_alpha=%s hw_enable=%s state=%s\n' \
+    "$(get_preset)" "$(gain_db_get)" "$(get_base)" "$_en" "$_thr" "$_atk" "$_rel" "$_alp" \
+    "${_r_thr:-unavailable}" "${_r_atk:-unavailable}" "${_r_rel:-unavailable}" \
+    "${_r_alp:-unavailable}" "${_r_en:-unavailable}" "$_st"
+  [ "$_ok" = "1" ] && return 0 || return 1
+}
+
+set_param() {
+  _k="$1"; _v="$2"
+  case "$_k" in
+    threshold)
+      _v=$(norm_hex "$_v") || { echo "invalid hex value (max 8 digits)" >&2; exit 2; }
+      [ $((0x$_v)) -gt 2147483647 ] && { echo "threshold must be < 80000000 (1.31)" >&2; exit 2; }
+      tas_lock_acquire || exit $?
+      migrate_conf || exit 1
+      printf 'threshold=%s\nautogain=0\npreset=custom\n' "$_v" | conf_merge_atomic "$CONF" || exit 1
+      ;;
+    attack|release|alpha)
+      _v=$(norm_hex "$_v") || { echo "invalid hex value (max 8 digits)" >&2; exit 2; }
+      tas_lock_acquire || exit $?
+      migrate_conf || exit 1
+      conf_set "$_k" "$_v" || exit 1
+      ;;
+    enabled)
+      case "$_v" in 0|1) ;; *) echo "enabled must be 0 or 1" >&2; exit 2 ;; esac
+      tas_lock_acquire || exit $?
+      migrate_conf || exit 1
+      conf_set enabled "$_v" || exit 1
+      ;;
+    *) echo "unknown key: $_k" >&2; exit 2 ;;
+  esac
+  apply_limiter || { _arc=$?; echo "apply failed" >&2; exit $_arc; }
+  echo "$_k=$_v"
+}
+
+apply_preset() {
+  case "$1" in
+    balanced|loud|protective|stock|off) ;;
+    *) echo "usage: tas_limiter preset {balanced|loud|protective|stock|off}" >&2; exit 2 ;;
+  esac
+  # lock before persisting: busy (75) leaves CONF+chip unchanged
+  tas_lock_acquire || exit $?
+  case "$1" in
+    balanced|loud|protective|stock)
+      case "$1" in
+        balanced)   _b=$D_BASE; _a=$D_ATK; _r=$D_REL; _al=$D_ALP; _ag=1 ;;
+        loud)       _b=$L_BASE; _a=$D_ATK; _r=$D_REL; _al=$D_ALP; _ag=1 ;;
+        protective) _b=$P_BASE; _a=$D_ATK; _r=$D_REL; _al=$D_ALP; _ag=1 ;;
+        stock)      _b=$S_THR;  _a=$S_ATK; _r=$S_REL; _al=$S_ALP; _ag=0 ;;
+      esac
+      # whole preset in ONE atomic write: concurrent readers never
+      # see a half-updated mix of old/new threshold+attack+...
+      printf 'preset=%s\nbase_threshold=%s\nthreshold=%s\nattack=%s\nrelease=%s\nalpha=%s\nautogain=%s\nenabled=1\n' \
+        "$1" "$_b" "$_b" "$_a" "$_r" "$_al" "$_ag" | conf_merge_atomic "$CONF" || { echo "conf write failed" >&2; exit 1; } ;;
+    off)
+      printf 'preset=off\nenabled=0\n' | conf_merge_atomic "$CONF" || { echo "conf write failed" >&2; exit 1; } ;;
+  esac
+  apply_limiter || { _arc=$?; echo "apply failed" >&2; exit $_arc; }
+  echo "preset=$1"
+}
+
+case "${1:-status}" in
+  apply|restore) apply_limiter || exit $? ;;
+  status)        status_limiter || exit $? ;;
+  get)           printf 'preset=%s gain_db=%s base=%s threshold=%s attack=%s release=%s alpha=%s enabled=%s\n' \
+                   "$(get_preset)" "$(gain_db_get)" "$(get_base)" "$(get_threshold)" "$(get_attack)" "$(get_release)" "$(get_alpha)" "$(get_enabled)" ;;
+  set)           set_param "$2" "$3" ;;
+  preset)        apply_preset "$2" ;;
+  *) echo "usage: $0 {apply|status|get|set <key> <value>|preset <name>}" >&2; exit 2 ;;
+esac

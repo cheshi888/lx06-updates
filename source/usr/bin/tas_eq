@@ -1,0 +1,224 @@
+#!/bin/sh
+# LX06 TAS5805M internal DSP EQ preset control (v5j)
+#
+# The TAS5805M has a 15-biquad EQ per channel in Book 0xAA. Xiaomi's stock
+# tuning lives in the left channel (woofer): 2 HPF + 9 peaking filters +
+# 4 phase/other filters; the right channel is flat. Our presets keep every
+# stock non-peaking filter and the right channel bit-exact, and only retune
+# the stock peaking bands (70/156/550/1180/4000/5000/7500/13000 Hz) so the
+# factory speaker protection and base tuning stay intact.
+#
+# All coefficient writes are verified by reading back Book 0xAA.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+. /usr/bin/tas_lock
+[ -f /usr/libexec/webui/conf_atomic.sh ] && . /usr/libexec/webui/conf_atomic.sh
+
+CONF=/data/webui/tas_eq.conf
+DIR=/usr/share/tas5805m
+TAS=/sys/devices/i2c-2/2-002c
+TOOL=/usr/bin/taseq
+DEFAULT_PRESET=stock
+PRESETS="stock bass vocal bright warm stock_pro bass_pro vocal_pro bright_pro warm_pro"
+
+tas_eq_norm() {
+  case "$1" in
+    stock|bass|vocal|bright|warm|stock_pro|bass_pro|vocal_pro|bright_pro|warm_pro) printf '%s' "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+tas_eq_get() {
+  _p=""
+  if [ -f "$CONF" ]; then
+    _p=$(sed -n 's/^[[:space:]]*preset[[:space:]]*=[[:space:]]*\([A-Za-z0-9_-]*\)[[:space:]]*$/\1/p' "$CONF" | head -1)
+  fi
+  _p=$(tas_eq_norm "$_p" 2>/dev/null) || _p=$DEFAULT_PRESET
+  printf '%s' "$_p"
+}
+
+tas_eq_file() {
+  printf '%s/eq_%s.txt' "$DIR" "$(tas_eq_get)"
+}
+
+# Coefficient ownership: a custom EQ (eq_custom_active) owns the chip
+# coefficients, else the loudness guard does while enabled on a *_pro
+# preset, else the base preset. Boot/guard/DTS re-applies must restore
+# the OWNER's file, not clobber it with the base preset (the old code
+# silently killed custom EQ / loudness step on every guard restore and
+# DTS toggle, and loudness_guard never noticed because its LAST_STEP
+# was unchanged). tas_eq set forces the base preset (user just picked
+# it; api clears eq_custom_active after a verified set).
+tas_eq_custom_file() {
+  _n=$(cat /data/webui/eq_custom_active 2>/dev/null | tr -d '\r\n')
+  [ -n "$_n" ] || return 1
+  case "$_n" in */*|*\\*) return 1 ;; esac
+  case "$_n" in
+    *[!A-Za-z0-9_-]*)
+      _enc=$(printf '%s' "$_n" | od -An -tx1 2>/dev/null | tr -d ' \n')
+      [ -n "$_enc" ] || return 1
+      _f="/data/webui/eq_custom_u~$_enc.txt" ;;
+    *) _f="/data/webui/eq_custom_$_n.txt" ;;
+  esac
+  [ -f "$_f" ] || return 1
+  printf '%s' "$_f"
+}
+
+tas_eq_loudness_file() {
+  [ -f /data/webui/loudness_enabled ] || return 1
+  _p=$(tas_eq_get)
+  case "$_p" in *_pro) ;; *) return 1 ;; esac
+  _out=$(amixer -c 0 get mysoftvol 2>/dev/null) || _out=""
+  _db=$(printf '%s' "$_out" | sed -n 's/.*\[\(-\?[0-9][0-9.]*\)dB\].*/\1/p' | head -1)
+  if [ -n "$_db" ]; then
+    _a=$(awk -v d="$_db" 'BEGIN { a = -d; if (a < 0) a = 0; printf "%d", a + 0.5 }')
+  else
+    _pct=$(printf '%s' "$_out" | sed -n 's/.*\[\([0-9][0-9]*\)%\].*/\1/p' | head -1)
+    case "$_pct" in ''|*[!0-9]*) _a=0 ;; *) _a=$((51 * (100 - _pct) / 100)) ;; esac
+  fi
+  if   [ "$_a" -lt 5 ];  then _s=0
+  elif [ "$_a" -lt 15 ]; then _s=10
+  elif [ "$_a" -lt 25 ]; then _s=20
+  elif [ "$_a" -lt 35 ]; then _s=30
+  else _s=40; fi
+  _f="$DIR/loudness/eq_${_p}_loud${_s}.txt"
+  [ -f "$_f" ] || return 1
+  printf '%s' "$_f"
+}
+
+tas_eq_owner_file() {
+  if [ "${TAS_EQ_FORCE_BASE:-0}" != "1" ]; then
+    tas_eq_custom_file && return 0
+    tas_eq_loudness_file && return 0
+  fi
+  tas_eq_file
+}
+
+# v5t: TAS5805M DSP_MISC (book0/page0/0x66) controls EQ/DRC bypass
+# (same-family TAS5822M datasheet: bit0=EQ bypass, bit1=DRC bypass,
+# bit3=left/right coefficient sharing; 0x84 = factory state with
+# EQ+DRC active and shared coefficients, which is why the R-channel
+# flat files are inert). v5s boots with 0x47 (EQ+DRC bypassed) so
+# every EQ preset switch was silently inaudible. Force the factory
+# 0x84 (and verify) on every apply; do not invent bit meanings for
+# the reserved bits 7/2.
+tas_dsp_misc_fix() {
+  tas_lock_acquire || return $?
+  i2cset -f -y 2 0x2c 0x00 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y 2 0x2c 0x7f 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y 2 0x2c 0x00 0x00 >/dev/null 2>&1 || return 1
+  _m=$(i2cget -f -y 2 0x2c 0x66 2>/dev/null)
+  if [ "$_m" != "0x84" ]; then
+    i2cset -f -y 2 0x2c 0x66 0x84 >/dev/null 2>&1 || return 1
+    sleep 0.02 2>/dev/null || true
+    _m=$(i2cget -f -y 2 0x2c 0x66 2>/dev/null)
+  fi
+  [ "$_m" = "0x84" ]
+}
+
+tas_dsp_misc_ok() {
+  tas_lock_acquire || return $?
+  i2cset -f -y 2 0x2c 0x00 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y 2 0x2c 0x7f 0x00 >/dev/null 2>&1 || return 1
+  i2cset -f -y 2 0x2c 0x00 0x00 >/dev/null 2>&1 || return 1
+  [ "$(i2cget -f -y 2 0x2c 0x66 2>/dev/null)" = "0x84" ]
+}
+
+tas_eq_apply() {
+  tas_lock_acquire || return $?
+  [ -x "$TOOL" ] || return 1
+  [ -e "$TAS" ] || return 1
+  # EQ bypass must be cleared or the written coefficients are inaudible
+  tas_dsp_misc_fix || return 1
+  _f=$(tas_eq_owner_file)
+  if [ ! -f "$_f" ]; then
+    _f="$DIR/eq_stock.txt"
+    [ -f "$_f" ] || return 1
+  fi
+  if ! "$TOOL" verify "$_f" >/dev/null 2>&1; then
+    "$TOOL" write "$_f" >/dev/null 2>&1 || return 1
+    "$TOOL" verify "$_f" >/dev/null 2>&1 || return 1
+  fi
+  # If loudness owns the coefficients, tell its guard the chip state
+  # was touched so it re-ramps to its hysteresis step next poll even
+  # when preset/step look unchanged to it. Before gain re-assert, so
+  # a gain failure cannot swallow the notification.
+  [ -f /data/webui/loudness_enabled ] && : > /tmp/loudness_reapply 2>/dev/null
+  # Writing the Book 0xAA sequence touches DEVICE_CTRL_2 only; re-assert
+  # the user's DIG_VOL_CTL (0x4C) gain afterwards just in case. This
+  # also returns the chip to Book0/Page0. Failure is real failure.
+  [ -x /usr/bin/audio_gain ] || return 1
+  /usr/bin/audio_gain apply >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# verify-owner: chip coefficients match whoever owns them (custom file,
+# any loudness step of the current pro preset, or the base preset)
+# and DSP_MISC 0x66=0x84. Used by tas_guard; the old guard only checked
+# 0x66, so coefficient rewrites by the OEM stack went unhealed.
+tas_eq_verify_owner() {
+  tas_lock_acquire || return $?
+  [ -x "$TOOL" ] && [ -e "$TAS" ] || return 1
+  tas_dsp_misc_ok || return 1
+  if _f=$(tas_eq_custom_file); then
+    "$TOOL" verify "$_f" >/dev/null 2>&1; return $?
+  fi
+  if [ -f /data/webui/loudness_enabled ]; then
+    _p=$(tas_eq_get)
+    case "$_p" in *_pro)
+      for _s in 0 10 20 30 40; do
+        "$TOOL" verify "$DIR/loudness/eq_${_p}_loud${_s}.txt" >/dev/null 2>&1 && return 0
+      done
+      return 1 ;;
+    esac
+  fi
+  "$TOOL" verify "$(tas_eq_file)" >/dev/null 2>&1
+}
+
+tas_eq_verify_state() {
+  tas_lock_acquire || { echo 0; return; }
+  [ -x "$TOOL" ] && [ -e "$TAS" ] || { echo 0; return; }
+  _f=$(tas_eq_file)
+  [ -f "$_f" ] || { echo 0; return; }
+  if "$TOOL" verify "$_f" >/dev/null 2>&1 && tas_dsp_misc_ok; then echo 1; else echo 0; fi
+}
+
+case "${1:-status}" in
+  apply)
+    tas_eq_apply || exit $?
+    ;;
+  set)
+    _p=$(tas_eq_norm "${2:-}") || { echo "invalid preset (stock|bass|vocal|bright|warm|stock_pro|bass_pro|vocal_pro|bright_pro|warm_pro)" >&2; exit 2; }
+    mkdir -p /data/webui 2>/dev/null
+    # Lock BEFORE persisting: a lock timeout (exit 75, busy) must
+    # leave both CONF and chip untouched so "not changed, retry" is
+    # literally true. tas_eq_file reads CONF, so persist atomically
+    # then apply inside the same lock; on apply failure the guard
+    # retries from CONF and status shows verified=0.
+    tas_lock_acquire || exit $?
+    printf 'preset=%s\n' "$_p" | atomic_write_file "$CONF" || exit 1
+    TAS_EQ_FORCE_BASE=1 tas_eq_apply || exit 3
+    case "$_p" in *_pro) echo "note: pro preset normalized -6dB; set audio_gain 6 for level compensation" >&2 ;; esac
+    echo "$_p"
+    ;;
+  restore)
+    exec "$0" set stock
+    ;;
+  status)
+    _p=$(tas_eq_get)
+    _v=$(tas_eq_verify_state)
+    if [ -e "$TAS" ]; then _hw=1; else _hw=0; fi
+    echo "preset=$_p verified=$_v hw=$_hw"
+    ;;
+  verify)
+    tas_eq_verify_owner || exit $?
+    ;;
+  list)
+    echo "$PRESETS"
+    ;;
+  *)
+    echo "usage: $0 {apply|set <stock|bass|vocal|bright|warm|*_pro>|restore|status|verify|list}" >&2
+    exit 2
+    ;;
+esac

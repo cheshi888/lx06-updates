@@ -1,0 +1,205 @@
+#!/bin/sh
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+
+. /usr/libexec/webui/ai_lib.sh
+[ -f /usr/libexec/webui/music_lib.sh ] && . /usr/libexec/webui/music_lib.sh
+[ -x /usr/bin/qjs ] && LX_QJS=/usr/bin/qjs || LX_QJS=/data/webui/lx_bin/qjs
+[ -f /usr/libexec/webui/lx_runner.js ] && LX_RUNNER=/usr/libexec/webui/lx_runner.js || LX_RUNNER=/data/webui/lx_bin/lx_runner.js
+export LX_QJS LX_RUNNER
+[ -f /usr/libexec/webui/lx_source_lib.sh ] && . /usr/libexec/webui/lx_source_lib.sh
+[ -f /data/webui/lx_bin/lx_source_lib.sh ] && [ ! -f /usr/libexec/webui/lx_source_lib.sh ] && . /data/webui/lx_bin/lx_source_lib.sh
+
+ensure_ai_dirs
+# singleton: two bridges would both answer every utterance
+exec 8>"$AI_DIR/bridge.lock" 2>/dev/null || exit 1
+flock -n 8 2>/dev/null || exit 0
+STATUS="$AI_DIR/bridge.status"
+PIDFILE="$AI_DIR/bridge.pid"
+DONEFILE="$AI_DIR/bridge.pipeline.done"
+echo $$ > "$PIDFILE" 2>/dev/null
+rm -f "$DONEFILE" "$AI_STREAM_STOP" 2>/dev/null
+ai_duck_recover
+
+log() {
+  logger -t mico_ai_bridge "$1" 2>/dev/null
+}
+
+write_status() { # $1 = single-line JSON result
+  [ -n "$1" ] || return 0
+  printf '%s,"time":"%s"}' "${1%?}" "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" > "$STATUS.tmp.$$" 2>/dev/null \
+    && mv "$STATUS.tmp.$$" "$STATUS" 2>/dev/null
+}
+
+handle_query() {
+  _q="$1"
+  # Local IP/后台地址 query: answered on-device, must work with the AI
+  # master switch off, so it runs before the enabled gate below (the
+  # voice_pipeline copy only covers direct/api callers).
+  if command -v local_net_query_try >/dev/null 2>&1; then
+    _LRES=$(local_net_query_try "$_q" 2>/dev/null)
+    case "$_LRES" in
+      *'"handled":true'*)
+        log "local net query: $_q"
+        write_status "$_LRES"
+        return 0
+        ;;
+    esac
+  fi
+  if command -v music_voice_try >/dev/null 2>&1; then
+    _MRES=$(music_voice_try "$_q" 2>/dev/null)
+    case "$_MRES" in
+      *'"handled":true'*)
+        log "music query: $_q"
+        write_status "$_MRES"
+        return 0
+        ;;
+    esac
+  fi
+  # v6.7: on-box LX-Music sources (voice switch source / play song)
+  if command -v lx_src_voice_try >/dev/null 2>&1; then
+    _XRES=$(lx_src_voice_try "$_q" 2>/dev/null)
+    case "$_XRES" in
+      *'"handled":true'*)
+        log "lx source query: $_q"
+        write_status "$_XRES"
+        return 0
+        ;;
+    esac
+  fi
+  if [ "$(cfg "$AI_DIR/settings.conf" enabled)" = "1" ]; then
+    log "voice query: $_q"
+    _RES=$(voice_pipeline "$_q" 2>/dev/null)
+    if [ -n "$_RES" ]; then
+      write_status "$_RES"
+      _act=$(printf '%s' "$_RES" | sed -n 's/.*"action":"\([a-z_]*\)".*/\1/p')
+      log "voice action=$_act"
+    fi
+  fi
+  return 0
+}
+
+PIPELINE_PID=""
+PENDING=""
+STOP_SINCE=0
+
+start_query() {
+  rm -f "$DONEFILE" 2>/dev/null
+  ( handle_query "$1"; : > "$DONEFILE" 2>/dev/null ) &
+  PIPELINE_PID=$!
+  STOP_SINCE=0
+}
+
+pipeline_busy() {
+  [ -n "$PIPELINE_PID" ] && [ ! -f "$DONEFILE" ] && [ -d "/proc/$PIPELINE_PID" ]
+}
+
+reap_pipeline() {
+  [ -n "$PIPELINE_PID" ] || return 0
+  if [ -f "$DONEFILE" ] || [ ! -d "/proc/$PIPELINE_PID" ]; then
+    wait "$PIPELINE_PID" 2>/dev/null
+    PIPELINE_PID=""
+    STOP_SINCE=0
+    rm -f "$DONEFILE" 2>/dev/null
+    if [ -n "$PENDING" ]; then
+      _q="$PENDING"; PENDING=""
+      start_query "$_q"
+    fi
+  elif [ "$STOP_SINCE" -gt 0 ]; then
+    _now=$(date +%s 2>/dev/null)
+    if [ -n "$_now" ] && [ $(( _now - STOP_SINCE )) -ge 15 ]; then
+      log "pipeline stuck after stop, killing pid=$PIPELINE_PID"
+      kill "$PIPELINE_PID" 2>/dev/null
+      ai_duck_force
+      wait "$PIPELINE_PID" 2>/dev/null
+      PIPELINE_PID=""
+      STOP_SINCE=0
+      rm -f "$DONEFILE" 2>/dev/null
+    fi
+  fi
+  return 0
+}
+
+bridge_shutdown() {
+  log "daemon stopping pid=$$"
+  ai_stop_all
+  [ -n "$PIPELINE_PID" ] && kill "$PIPELINE_PID" 2>/dev/null
+  rm -f "$PIDFILE" 2>/dev/null
+  exit 0
+}
+trap bridge_shutdown TERM INT
+
+LAST_RAW=""
+LAST_SIG=""
+PRIMED=0
+
+log "daemon started pid=$$"
+
+while true; do
+  reap_pipeline
+  RAW=$(timeout -s KILL -t 1 "$UBUS_BIN" call mibrain nlp_result_get '{}' 2>/dev/null)
+  if [ -n "$RAW" ] && [ "$RAW" != "$LAST_RAW" ]; then
+    LAST_RAW="$RAW"
+    LINES=$(printf '%s' "$RAW" | "$JQ" -r '
+      (.data? // .) as $d
+      | (($d.info // "{}") | (fromjson? // {})) as $info
+      | ($info.result // []) | .[]
+      | (.nlp | (fromjson? // {})) as $n
+      | ( ([ $n.response.answer[]? | .intention.query? ] | map(select(type=="string" and length>0)) | .[0])
+          // $n.request.query? // $n.query? // "" ) as $q
+      | ($q | gsub("[\r\n\t]"; " ")) as $qq
+      | "S|" + ((($n.meta.timestamp // 0) | tostring) + "|" + ($n.meta.request_id // "") + "|" + $qq),
+        "Q|" + $qq
+    ' 2>/dev/null)
+    NEW=""
+    if [ -n "$LINES" ]; then
+      OLDIFS="$IFS"
+      IFS='
+'
+      if [ "$PRIMED" = "0" ]; then
+        for item in $LINES; do
+          case "$item" in
+            S\|*) LAST_SIG="${item#S|}"; break ;;
+          esac
+        done
+        PRIMED=1
+      else
+        c_sig=""
+        for item in $LINES; do
+          case "$item" in
+            S\|*) c_sig="${item#S|}" ;;
+            Q\|*)
+              q="${item#Q|}"
+              [ -z "$q" ] && continue
+              if [ -n "$c_sig" ] && [ "$c_sig" != "$LAST_SIG" ]; then
+                LAST_SIG="$c_sig"
+                NEW="$q"
+                break
+              fi
+              ;;
+          esac
+        done
+      fi
+      IFS="$OLDIFS"
+    fi
+
+    if [ -n "$NEW" ]; then
+      if pipeline_busy; then
+        if [ "$(cfg "$AI_DIR/settings.conf" enabled)" = "1" ] && stop_words_match "$NEW"; then
+          log "barge-in stop: $NEW (matched $STOP_WORD)"
+          PENDING=""
+          ai_stop_all
+          STOP_SINCE=$(date +%s 2>/dev/null)
+          case "$STOP_SINCE" in ''|*[!0-9]*) STOP_SINCE=1 ;; esac
+        else
+          log "queued pending query: $NEW"
+          PENDING="$NEW"
+        fi
+      else
+        start_query "$NEW"
+      fi
+    fi
+  fi
+  sleep 1
+done

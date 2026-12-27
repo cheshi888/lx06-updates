@@ -1,0 +1,593 @@
+#!/bin/sh /etc/rc.common
+# LX06 hot-update + maintain daemon.
+#
+# Hot-update: bind-mount /data/hotupdate/overlay/* over matching
+# rootfs files early at boot (START=11, after boot S10 mounts /data,
+# before alsa S15 / dropbear S50 / webui S97). Overlay scripts are
+# syntax-checked first; a broken overlay is NOT mounted and stock
+# firmware runs (rescue via SSH: /etc/init.d/hotupdate rollback).
+#
+# Maintain (免维护, v7.0): one background loop, tick 20s, keeps the
+# box reachable with zero user action:
+#   * clock: fake-hwclock restore (saved epoch, floored at the
+#     firmware pack date /etc/lx06_clock_floor) before wireless/frpc;
+#     NTP/htpdate sync with backoff; clock_saved is written ONLY
+#     after a real sync -- a restored fake time is never re-saved.
+#   * wifi_guard: power_save off; wpa/IP/gateway check; escalate
+#     reconnect -> reassociate+DHCP -> wireless restart with
+#     doubling backoff. Never interferes during AP provisioning
+#     (hostapd / in_config_mode_flag) or the first 180s of boot.
+#   * frpc self-heal: restarts frpc only when the user switch says
+#     enabled+autostart and no fresh inhibit exists (Web/SSH stop
+#     stamps /tmp/frpc_inhibit with uptime, honoured 30min; reboot
+#     or explicit start clears it). A wrapper alive with no frpc
+#     child for 4 checks is stuck and is restarted too.
+#   * SSH self-heal: SSH is default ON; only /data/webui/ssh_disabled
+#     (Web service stop) turns it off. Maintain restarts dropbear
+#     if it dies while enabled, and stops it if it is running while
+#     disabled (legacy /data/ssh_en bypass at S50).
+#   * log cap (日志封顶): every ~5min copytruncate-trim every known
+#     log to a per-file cap (tmpfs logs small: /tmp eats RAM, fatal
+#     on the 128MB board), keep one .1 generation for /data logs,
+#     prune aged .gz/core/tarball leftovers, and trim harder when
+#     tmpfs free space runs low. Manual: hotupdate log_trim.
+# Never blocks boot: always returns 0.
+# NOTE for packaging: rc.d symlink S11hotupdate -> ../init.d/hotupdate
+# must exist in the image.
+START=11
+
+EXTRA_COMMANDS="status rollback apply check maintain_status log_trim"
+EXTRA_HELP="	status	Show hot-update version/status JSON
+	rollback	Roll back to the backup overlay
+	apply <pkg>	Apply a hot-update package (tar.gz)
+	check		Check CHECK_URL for a newer hot-update
+	maintain_status	Show maintain daemon state
+	log_trim	Trim all logs to their caps now"
+
+# Overridable for host mock tests; device defaults are the real paths.
+LX06_WEBUI_DIR="${LX06_WEBUI_DIR:-/data/webui}"
+LX06_CLOCK_FLOOR_FILE="${LX06_CLOCK_FLOOR_FILE:-/etc/lx06_clock_floor}"
+LX06_MAINTAIN_PID="${LX06_MAINTAIN_PID:-/tmp/lx06_maintain.pid}"
+LX06_MAINTAIN_BOOTED="${LX06_MAINTAIN_BOOTED:-/tmp/lx06_maintain.booted}"
+LX06_FRPC_INHIBIT="${LX06_FRPC_INHIBIT:-/tmp/frpc_inhibit}"
+LX06_FRP_PRESET="${LX06_FRP_PRESET:-/usr/libexec/webui/frp_preset.conf}"
+LX06_FRP_LEGACY_DIR="${LX06_FRP_LEGACY_DIR:-/data/frp}"
+LX06_TMP_DIR="${LX06_TMP_DIR:-/tmp}"
+LX06_DATA_DIR="${LX06_DATA_DIR:-/data}"
+LX06_VAR_LOG="${LX06_VAR_LOG:-/var/log}"
+
+_hu_lib() {
+  # Prefer overlay lib: stock lib may lack newer path whitelist entries.
+  if [ -f /data/hotupdate/overlay/usr/libexec/webui/hotupdate_lib.sh ]; then
+    . /data/hotupdate/overlay/usr/libexec/webui/hotupdate_lib.sh
+  elif [ -f /usr/libexec/webui/hotupdate_lib.sh ]; then
+    . /usr/libexec/webui/hotupdate_lib.sh
+  else
+    return 1
+  fi
+}
+
+_maintain_floor() {
+  _mf=$(cat "$LX06_CLOCK_FLOOR_FILE" 2>/dev/null | tr -d ' \r\n')
+  case "$_mf" in ''|*[!0-9]*) _mf=1798128000 ;; esac
+  printf '%s' "$_mf"
+}
+
+_maintain_uptime() {
+  _mu=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  case "$_mu" in ''|*[!0-9]*) _mu=9999 ;; esac
+  printf '%s' "$_mu"
+}
+
+_maintain_log() {
+  mkdir -p "$LX06_WEBUI_DIR" 2>/dev/null
+  _sz=0
+  [ -f "$LX06_WEBUI_DIR/wifi_guard.log" ] && \
+    _sz=$(wc -c < "$LX06_WEBUI_DIR/wifi_guard.log" 2>/dev/null | tr -d ' ')
+  case "$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+  [ "$_sz" -gt 131072 ] && mv -f "$LX06_WEBUI_DIR/wifi_guard.log" "$LX06_WEBUI_DIR/wifi_guard.log.1" 2>/dev/null
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LX06_WEBUI_DIR/wifi_guard.log" 2>/dev/null
+  logger -t wifi_guard "$*" 2>/dev/null
+}
+
+# --- clock -----------------------------------------------------------
+# RTC resets to 2026-02-09 on power cycle. Stock sync (htpdate via
+# miio_helper) can stall forever; then frpc OIDC TLS ("certificate is
+# not yet valid") and miio cloud TLS both fail. Restore a sane time
+# at S11, then really sync in the maintain loop.
+_clock_restore() {
+  _floor=$(_maintain_floor)
+  _saved=$(cat "$LX06_WEBUI_DIR/clock_saved" 2>/dev/null | tr -d ' \r\n')
+  case "$_saved" in ''|*[!0-9]*) _saved=0 ;; esac
+  # Sanity: ignore saved times before the floor or absurdly future
+  # (> floor + 10 years); a bogus future clock breaks TLS just as bad.
+  if [ "$_saved" -lt "$_floor" ] || [ "$_saved" -gt $((_floor + 315576000)) ]; then
+    _saved=$_floor
+  fi
+  _now=$(date +%s 2>/dev/null || echo 0)
+  if [ "$_saved" -gt "$_now" ]; then
+    date -s "@$_saved" >/dev/null 2>&1 && \
+      logger -t timesync "clock restored to $_saved (floor $_floor)" 2>/dev/null
+  fi
+}
+
+# One real sync attempt. rc0 only when NTP or htpdate actually
+# succeeded AND the resulting clock is in [floor, floor+10y]; only
+# then is clock_saved written and /tmp/ntp.status signalled (stock
+# mico_aivs_lab waits for it before creating its TTS usock).
+# Both tools are timeout-wrapped: an unbounded ntpd -q against a
+# blackholed UDP path would stall the whole maintain loop (wifi
+# guard, frpc/SSH heal, log trim) for minutes. busybox timeout
+# needs -t (device idiom, cf. frpc_run).
+_clock_in_range() {
+  _cir_now=$(date +%s 2>/dev/null || echo 0)
+  case "$_cir_now" in ''|*[!0-9]*) return 1 ;; esac
+  _cir_floor=$(_maintain_floor)
+  [ "$_cir_now" -ge "$_cir_floor" ] && \
+    [ "$_cir_now" -le $((_cir_floor + 315576000)) ]
+}
+_clock_try_sync() {
+  ip route 2>/dev/null | grep -q '^default' || return 1
+  _sync_ok=0
+  if timeout -t 20 /usr/sbin/ntpd -n -q -p 223.5.5.5 -p 120.25.115.20 -p ntp.aliyun.com >/dev/null 2>&1 \
+      && _clock_in_range; then
+    _sync_ok=1
+  elif timeout -t 15 /usr/sbin/htpdate -d -l -t -s www.mi.com >/dev/null 2>&1 \
+      && _clock_in_range; then
+    _sync_ok=1
+  fi
+  [ "$_sync_ok" = "1" ] || return 1
+  _now=$(date +%s 2>/dev/null || echo 0)
+  mkdir -p "$LX06_WEBUI_DIR" 2>/dev/null
+  echo "$_now" > "$LX06_WEBUI_DIR/clock_saved.tmp" 2>/dev/null && \
+    mv "$LX06_WEBUI_DIR/clock_saved.tmp" "$LX06_WEBUI_DIR/clock_saved" 2>/dev/null && \
+    sync 2>/dev/null
+  touch /tmp/clock_synced /tmp/ntp.status 2>/dev/null
+  return 0
+}
+
+# --- wifi ------------------------------------------------------------
+_wifi_provisioning() {
+  [ -f /tmp/in_config_mode_flag ] && return 0
+  ps 2>/dev/null | grep -q '[h]ostapd'
+}
+
+# --- frpc ------------------------------------------------------------
+# Echo "1" when maintain may (re)start frpc, else "0 <reason>".
+# Mirrors frp_lib.sh frp_dir/frp_load semantics without sourcing it:
+# the effective dir is the legacy dir ONLY when it holds a real
+# takeover marker (config/binary/seed marker), never merely because
+# the directory exists -- an empty /data/frp must not shadow the
+# user's /data/webui/frp config (incl. enabled=0) with the preset.
+#   frp.conf present  -> enabled/autostart from file (defaults 1/0)
+#   only frpc.toml    -> de-facto enabled+autostart (takeover setup)
+#   seed marker only  -> user deleted the config; respect it
+#   only baked preset -> enabled+autostart (seeded at frpc boot)
+#   inhibit file      -> user stopped it; hands off for 30 min.
+#     Expiry is load-bearing: procd restart is async, so stop_service
+#     can run AFTER start_service cleared the inhibit and kill the
+#     new instance; a permanent inhibit would then strand the box
+#     with no tunnel and no maintain recovery (seen 2026-12-25).
+#     Permanent off is enabled=0/autostart=0 in the Web page.
+#     Writers stamp the file with uptime (monotonic): a wall-clock
+#     step from a late NTP sync must not expire a fresh user stop
+#     early, nor strand it. Empty/legacy files fall back to mtime.
+_frpc_wanted() {
+  if [ -f "$LX06_FRPC_INHIBIT" ]; then
+    _fw_stamp=$(cat "$LX06_FRPC_INHIBIT" 2>/dev/null | tr -d ' \r\n')
+    case "$_fw_stamp" in
+      ''|*[!0-9]*)
+        _fw_mt=$(date -r "$LX06_FRPC_INHIBIT" +%s 2>/dev/null)
+        _fw_now=$(date +%s 2>/dev/null || echo 0)
+        case "$_fw_mt" in ''|*[!0-9]*) echo "0 inhibit"; return ;; esac
+        if [ $((_fw_now - _fw_mt)) -lt 1800 ]; then echo "0 inhibit"; return; fi
+        ;;
+      *)
+        _fw_up=$(_maintain_uptime)
+        if [ "$_fw_up" -ge "$_fw_stamp" ] && \
+           [ $((_fw_up - _fw_stamp)) -lt 1800 ]; then
+          echo "0 inhibit"; return
+        fi
+        ;;
+    esac
+    rm -f "$LX06_FRPC_INHIBIT" 2>/dev/null
+  fi
+  _fw_dir="$LX06_WEBUI_DIR/frp"
+  for _fw_m in frp.conf frpc.toml frpc.ini frpc frpc.gz start.sh .preset_seeded; do
+    if [ -f "$LX06_FRP_LEGACY_DIR/$_fw_m" ]; then
+      _fw_dir="$LX06_FRP_LEGACY_DIR"; break
+    fi
+  done
+  if [ -f "$_fw_dir/frp.conf" ]; then
+    _fw_en=$(sed -n 's/^enabled=//p' "$_fw_dir/frp.conf" 2>/dev/null | head -1 | tr -d ' \r')
+    _fw_as=$(sed -n 's/^autostart=//p' "$_fw_dir/frp.conf" 2>/dev/null | head -1 | tr -d ' \r')
+    case "$_fw_en" in 0|no|NO|false|FALSE|off|OFF) echo "0 disabled"; return ;; esac
+    case "$_fw_as" in 1|yes|YES|true|TRUE|on|ON) echo "1" ;; *) echo "0 autostart-off" ;; esac
+    return
+  fi
+  [ -f "$_fw_dir/frpc.toml" ] && { echo "1"; return; }
+  [ -f "$_fw_dir/.preset_seeded" ] && { echo "0 preset-deleted"; return; }
+  [ -f "$LX06_FRP_PRESET" ] && { echo "1"; return; }
+  echo "0 unconfigured"
+}
+
+_frpc_running() {
+  # frpc child, its wrapper (retrying internally), or a foreign
+  # start.sh loop: in all cases somebody already owns frpc.
+  ps 2>/dev/null | grep -qE '[f]rpc -c|[f]rpc_run|[f]rp/start\.sh'
+}
+
+_frpc_child() { ps 2>/dev/null | grep -q '[f]rpc -c'; }
+
+# --- log rotation cap ------------------------------------------------
+# Audit (2026-12-25): already capped elsewhere -- /var/log/messages
+# by stock easy_logcut cron (1MB -> /data/log/messages.N.gz, 18 gens,
+# /data/log pruned over 2MB), airplay.log 32K / snapcast.log 24K by
+# their own trim loops, hotupdate.log 256K->.1, wifi_guard.log
+# 128K->.1. NOT capped before this: frpc.log on /data (frp maxDays=3
+# does not bound the wrapper's >> appends), bluetoothd -d / dmsg
+# (cat /proc/kmsg) / hostapd -d / hciattach logs on tmpfs, features
+# 2/3/4 logs on tmpfs, AI voice history on /data, stat_points and
+# stock /data/log + /data/usr/log files. tmpfs logs eat RAM directly;
+# on the 128MB board one runaway debug log OOMs the box.
+# Trim is copytruncate (cat > file): inode is preserved so writers
+# holding an O_APPEND fd (frpc wrapper, syslog-ng, bluetoothd) keep
+# writing to the same file; mv-rotation would strand them on the
+# renamed inode. A few lines appended mid-trim may be lost -- fine
+# for logs. /data logs keep one .1 generation (the trimmed tail).
+_LT_COUNT=0
+_log_trim_file() { # <file> <cap_bytes> <keep_bytes> [save_dot1]
+  [ -f "$1" ] && [ ! -L "$1" ] || return 0
+  _lt_sz=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
+  case "$_lt_sz" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$_lt_sz" -gt "$2" ] || return 0
+  # PID-suffixed temps: a manual `hotupdate log_trim` racing the
+  # maintain loop must not clobber the same .trim.tmp mid-copy.
+  _lt_tmpf="$1.trim.tmp.$$"
+  # tail -c can start mid-line; drop the partial first line.
+  tail -c "$3" "$1" 2>/dev/null | tail -n +2 > "$_lt_tmpf" 2>/dev/null \
+    || { rm -f "$_lt_tmpf" 2>/dev/null; return 0; }
+  if [ "${4:-0}" = "1" ]; then
+    cp "$_lt_tmpf" "$1.1.tmp.$$" 2>/dev/null \
+      && mv -f "$1.1.tmp.$$" "$1.1" 2>/dev/null
+    rm -f "$1.1.tmp.$$" 2>/dev/null
+  fi
+  cat "$_lt_tmpf" > "$1" 2>/dev/null
+  rm -f "$_lt_tmpf" 2>/dev/null
+  _LT_COUNT=$((_LT_COUNT + 1))
+  _maintain_log "log trimmed $1 ${_lt_sz}B cap=$2 keep<=$3"
+  return 0
+}
+
+_log_trim_all() {
+  _LT_COUNT=0
+  _lt_tmp="$LX06_TMP_DIR"; _lt_data="$LX06_DATA_DIR"
+  # tmpfs (RAM!): debug/kernel logs tightest, generic backstop 256K.
+  _log_trim_file "$_lt_tmp/bluetoothd.log" 131072 65536
+  _log_trim_file "$_lt_tmp/dmsg.log" 131072 65536
+  _log_trim_file "$_lt_tmp/hostapd.log" 131072 65536
+  _log_trim_file "$_lt_tmp/nxp_hciattach.log" 65536 32768
+  _log_trim_file "$_lt_tmp/rtk_hciattach.log" 65536 32768
+  _log_trim_file "$_lt_tmp/stat_points_rom.log" 262144 131072
+  # syslog-ng main log: easy_logcut (1MB, archives to /data) is the
+  # primary rotator; this is only a backstop if cron/easy_logcut die.
+  _log_trim_file "$LX06_VAR_LOG/messages" 1048576 262144
+  for _lt_f in "$_lt_tmp"/*.log "$_lt_tmp"/log/*.log \
+      "$_lt_tmp"/features2/*.log "$_lt_tmp"/features3/*.log \
+      "$_lt_tmp"/features4/*.log; do
+    _log_trim_file "$_lt_f" 262144 131072
+  done
+  # /data (flash): 512K cap, keep 256K tail + one .1 generation.
+  _log_trim_file "$LX06_WEBUI_DIR/frp/frpc.log" 524288 262144 1
+  _log_trim_file "$LX06_FRP_LEGACY_DIR/frpc.log" 524288 262144 1
+  _log_trim_file "$LX06_VAR_LOG/stat_points_rom.log" 262144 131072
+  for _lt_f in "$LX06_WEBUI_DIR"/*.log "$_lt_data"/hotupdate/*.log; do
+    _log_trim_file "$_lt_f" 262144 131072 1
+  done
+  for _lt_f in "$LX06_WEBUI_DIR"/ai/history_*.log \
+      "$_lt_data"/log/*.log "$_lt_data"/usr/log/*.log \
+      "$_lt_data"/log/*/*.log "$_lt_data"/usr/log/*/*.log; do
+    _log_trim_file "$_lt_f" 524288 262144 1
+  done
+  # Any other webui subdir log (btcast/cloudmusic/...): frp/ and ai/
+  # have their own caps above and must not be re-cut tighter here.
+  for _lt_f in "$LX06_WEBUI_DIR"/*/*.log; do
+    case "$_lt_f" in
+      "$LX06_WEBUI_DIR"/frp/*|"$LX06_WEBUI_DIR"/ai/*) continue ;;
+    esac
+    _log_trim_file "$_lt_f" 262144 131072 1
+  done
+  # Aged leftovers: archived syslog generations beyond 30 days,
+  # easy_logcut generations past 8 (stock keeps 18; 9 is plenty and
+  # bounds /data/log), stale core dumps / collect_log tarballs.
+  find "$_lt_data/log" "$_lt_data/usr/log" -name '*.gz' -mtime +30 \
+    -exec rm -f {} \; 2>/dev/null
+  # v7.3 slimming: keep only messages.0/1.gz (was 8 gens ~900KB
+  # on a 13.4MB /data); current messages log is untouched.
+  rm -f "$_lt_data"/log/messages.[2-9].gz \
+        "$_lt_data"/log/messages.1[0-9].gz 2>/dev/null
+  find "$_lt_tmp" -maxdepth 1 \( -name 'core.*.gz' -o -name '*.core' \
+    -o -name 'log.tar.gz' -o -name 'mico.log' \) -mtime +1 \
+    -exec rm -f {} \; 2>/dev/null
+  # tmpfs pressure guard: under 16MB free, trim every tmpfs log hard
+  # and drop core/tarball leftovers regardless of age. This is the
+  # last line before a runaway log OOMs a 128MB board.
+  _lt_avail=$(df -Pk "$_lt_tmp" 2>/dev/null | awk 'NR==2{print $4+0}')
+  case "$_lt_avail" in ''|*[!0-9]*) _lt_avail=999999 ;; esac
+  if [ "$_lt_avail" -lt 16384 ]; then
+    _maintain_log "tmpfs low avail=${_lt_avail}KB, aggressive log trim"
+    for _lt_f in "$_lt_tmp"/*.log "$_lt_tmp"/log/*.log \
+        "$_lt_tmp"/features2/*.log "$_lt_tmp"/features3/*.log \
+        "$_lt_tmp"/features4/*.log "$LX06_VAR_LOG/messages"; do
+      _log_trim_file "$_lt_f" 32768 16384
+    done
+    rm -f "$_lt_tmp"/core.*.gz "$_lt_tmp"/*.core \
+          "$_lt_tmp"/log.tar.gz 2>/dev/null
+    _lt_avail=$(df -Pk "$_lt_tmp" 2>/dev/null | awk 'NR==2{print $4+0}')
+  fi
+  echo "ts=$(date +%s 2>/dev/null) trimmed=$_LT_COUNT tmp_avail_kb=${_lt_avail:-?}" \
+    > "$_lt_tmp/log_trim.status" 2>/dev/null
+  return 0
+}
+
+# --- maintain loop ---------------------------------------------------
+_maintain_loop() {
+  # Only remove the pidfile if it still names this loop: after a
+  # restart the file belongs to the successor loop, and deleting it
+  # would let a later `start` spawn a duplicate maintain.
+  sleep 1
+  _m_my_pid=$(cat "$LX06_MAINTAIN_PID" 2>/dev/null | tr -d ' \r\n')
+  trap '[ "$(cat "$LX06_MAINTAIN_PID" 2>/dev/null | tr -d " \r\n")" = "$_m_my_pid" ] && rm -f "$LX06_MAINTAIN_PID" 2>/dev/null; exit 0' TERM INT
+  _m_tick=0
+  _m_wifi_fails=0; _m_wifi_restart_at=8
+  _m_clock_wait=0; _m_clock_backoff=1; _m_clock_synced=0; _m_clock_bad=0
+  _m_frpc_wait=0; _m_frpc_backoff=3; _m_frpc_nochild=0
+  _m_ssh_wait=0; _m_ssh_backoff=3
+  while :; do
+    sleep 20; _m_tick=$((_m_tick + 1))
+    _m_now=$(date +%s 2>/dev/null || echo 0)
+    _m_up=$(_maintain_uptime)
+
+    # Clock stepped out of range mid-run (stock htpdate/phone time,
+    # RTC glitch): do not wait out the 6h resync interval with TLS
+    # broken. Force one immediate attempt per bad episode; failure
+    # backoff below still applies (flag clears once back in range).
+    if _clock_in_range; then
+      _m_clock_bad=0
+    elif [ "$_m_clock_bad" = "0" ]; then
+      _m_clock_bad=1; _m_clock_wait=0
+      _maintain_log "clock out of range now=$_m_now floor=$(_maintain_floor), forcing resync"
+    fi
+
+    # clock: sync ASAP until first real sync, then every ~6h.
+    if [ "$_m_clock_wait" -gt 0 ]; then
+      _m_clock_wait=$((_m_clock_wait - 1))
+    elif _clock_try_sync; then
+      [ "$_m_clock_synced" = "0" ] && _maintain_log "clock synced epoch=$(date +%s 2>/dev/null)"
+      _m_clock_synced=1; _m_clock_backoff=1; _m_clock_wait=1080
+    else
+      # No route yet is not a failure: retry next tick. With a route
+      # but failing NTP/htpdate, back off 20s -> 300s cap.
+      if ip route 2>/dev/null | grep -q '^default'; then
+        _m_clock_wait=$_m_clock_backoff
+        _m_clock_backoff=$((_m_clock_backoff * 3))
+        [ "$_m_clock_backoff" -gt 15 ] && _m_clock_backoff=15
+      fi
+    fi
+
+    # wifi guard. Provisioning (AP/BLE config) is hands-off entirely,
+    # including power_save: wlan0 is the AP interface then.
+    if _wifi_provisioning; then
+      echo "ap_mode $_m_now" > /tmp/wifi_guard.status 2>/dev/null
+      _m_wifi_fails=0; _m_wifi_restart_at=8
+    elif [ "$_m_up" -lt 180 ]; then
+      /usr/sbin/iw dev wlan0 set power_save off >/dev/null 2>&1
+      echo "boot_grace uptime=$_m_up ts=$_m_now" > /tmp/wifi_guard.status 2>/dev/null
+    else
+      /usr/sbin/iw dev wlan0 set power_save off >/dev/null 2>&1
+      _st=$(wpa_cli -i wlan0 status 2>/dev/null | sed -n 's/^wpa_state=//p')
+      _ip=$(ip addr show wlan0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -1)
+      _gw=$(ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -1)
+      _ok=0
+      if [ "$_st" = "COMPLETED" ] && [ -n "$_ip" ] && [ -n "$_gw" ]; then
+        if ping -c 1 -W 2 -q "$_gw" >/dev/null 2>&1; then
+          _ok=1
+        elif ping -c 1 -W 2 -q 223.5.5.5 >/dev/null 2>&1; then
+          _ok=1  # gateway blocks ICMP but internet works: not a fault
+        fi
+      fi
+      if [ "$_ok" = "1" ]; then
+        [ "$_m_wifi_fails" -gt 0 ] && \
+          _maintain_log "wifi recovered state=$_st ip=$_ip gw=$_gw after $_m_wifi_fails fails"
+        _m_wifi_fails=0; _m_wifi_restart_at=8
+        _sig=$(iw dev wlan0 link 2>/dev/null | sed -n 's/.*signal: //p')
+        echo "ok state=$_st ip=$_ip gw=$_gw signal=$_sig ts=$_m_now" > /tmp/wifi_guard.status 2>/dev/null
+      else
+        _m_wifi_fails=$((_m_wifi_fails + 1))
+        _maintain_log "wifi fail#$_m_wifi_fails state=$_st ip=$_ip gw=$_gw"
+        echo "fail#$_m_wifi_fails state=$_st ip=$_ip gw=$_gw ts=$_m_now" > /tmp/wifi_guard.status 2>/dev/null
+        if [ "$_m_wifi_fails" -eq 2 ]; then
+          wpa_cli -i wlan0 reconnect >/dev/null 2>&1
+          _maintain_log "wifi action reconnect"
+        elif [ "$_m_wifi_fails" -eq 4 ]; then
+          wpa_cli -i wlan0 reassociate >/dev/null 2>&1
+          _ud=$(ps 2>/dev/null | grep '[u]dhcpc' | awk '{print $1}' | head -1)
+          [ -n "$_ud" ] && kill -USR1 "$_ud" 2>/dev/null
+          _maintain_log "wifi action reassociate+dhcp_renew udhcpc=$_ud"
+        elif [ "$_m_wifi_fails" -ge "$_m_wifi_restart_at" ]; then
+          _maintain_log "wifi action wireless_restart (next at +$((_m_wifi_restart_at * 2)) fails)"
+          /etc/init.d/wireless restart >/dev/null 2>&1
+          _m_wifi_fails=0
+          _m_wifi_restart_at=$((_m_wifi_restart_at * 2))
+          [ "$_m_wifi_restart_at" -gt 64 ] && _m_wifi_restart_at=64
+          sleep 15
+        fi
+      fi
+    fi
+
+    # frpc + SSH self-heal every ~60s
+    if [ $((_m_tick % 3)) -eq 0 ]; then
+      if _frpc_child; then
+        _m_frpc_wait=0; _m_frpc_backoff=3; _m_frpc_nochild=0
+      elif _frpc_running; then
+        # Wrapper/start.sh alive but no frpc child: normal only
+        # briefly (wait_net <=120s, crash backoff <=60s). Four
+        # consecutive 60s checks with no child means the wrapper is
+        # stuck (hung probe/sleep) -- counting it as "running"
+        # forever would strand the tunnel with no recovery.
+        _m_frpc_nochild=$((_m_frpc_nochild + 1))
+        if [ "$_m_frpc_nochild" -ge 4 ] && [ "$_m_frpc_wait" -le 0 ]; then
+          _fw=$(_frpc_wanted)
+          if [ "$_fw" = "1" ]; then
+            _maintain_log "frpc wrapper no child x$_m_frpc_nochild, restarting frpc"
+            /etc/init.d/frpc restart >/dev/null 2>&1
+            _m_frpc_nochild=0
+            _m_frpc_wait=$_m_frpc_backoff
+            _m_frpc_backoff=$((_m_frpc_backoff * 2))
+            [ "$_m_frpc_backoff" -gt 30 ] && _m_frpc_backoff=30
+          else
+            _m_frpc_nochild=0
+          fi
+        elif [ "$_m_frpc_wait" -gt 0 ]; then
+          _m_frpc_wait=$((_m_frpc_wait - 3))
+        fi
+      elif [ "$_m_frpc_wait" -gt 0 ]; then
+        _m_frpc_wait=$((_m_frpc_wait - 3))
+      else
+        _fw=$(_frpc_wanted)
+        if [ "$_fw" = "1" ]; then
+          _maintain_log "frpc missing, restarting (backoff ${_m_frpc_backoff} ticks)"
+          /etc/init.d/frpc restart >/dev/null 2>&1
+          _m_frpc_wait=$_m_frpc_backoff
+          _m_frpc_backoff=$((_m_frpc_backoff * 2))
+          [ "$_m_frpc_backoff" -gt 30 ] && _m_frpc_backoff=30
+        fi
+      fi
+
+      if [ -f "$LX06_WEBUI_DIR/ssh_disabled" ]; then
+        _m_ssh_wait=0; _m_ssh_backoff=3
+        # Enforce the opt-out: stock dropbear also starts when the
+        # legacy /data/ssh_en (or non-release channel) is present,
+        # bypassing ssh_disabled at S50. Web stop already stopped
+        # it; this catches boot/manual starts while disabled.
+        if ps 2>/dev/null | grep -q '[d]ropbear'; then
+          _maintain_log "ssh_disabled set but dropbear running, stopping SSH"
+          rm -f /tmp/ssh_en 2>/dev/null
+          /etc/init.d/dropbear stop >/dev/null 2>&1
+        fi
+      elif ps 2>/dev/null | grep -q '[d]ropbear'; then
+        _m_ssh_wait=0; _m_ssh_backoff=3
+      elif [ "$_m_up" -ge 60 ] && [ "$_m_ssh_wait" -le 0 ]; then
+        _maintain_log "dropbear missing, starting SSH (default on)"
+        echo 1 > /tmp/ssh_en 2>/dev/null
+        /etc/init.d/dropbear start >/dev/null 2>&1
+        _m_ssh_wait=$_m_ssh_backoff
+        _m_ssh_backoff=$((_m_ssh_backoff * 2))
+        [ "$_m_ssh_backoff" -gt 30 ] && _m_ssh_backoff=30
+      elif [ "$_m_ssh_wait" -gt 0 ]; then
+        _m_ssh_wait=$((_m_ssh_wait - 3))
+      fi
+    fi
+
+    # log cap every ~5min (tick 2 first: ~40s after maintain start,
+    # so a log bloated before reboot/apply is cut early).
+    if [ $((_m_tick % 15)) -eq 2 ]; then
+      _log_trim_all
+    fi
+
+    echo "tick=$_m_tick uptime=$_m_up now=$_m_now clock_synced=$_m_clock_synced wifi_fails=$_m_wifi_fails frpc_wanted=$(_frpc_wanted) frpc_nochild=$_m_frpc_nochild ssh_disabled=$([ -f "$LX06_WEBUI_DIR/ssh_disabled" ] && echo 1 || echo 0) log_trim=$(cat "$LX06_TMP_DIR/log_trim.status" 2>/dev/null)" \
+      > /tmp/maintain.status 2>/dev/null
+  done
+}
+
+_maintain_pid() {
+  _mp=$(cat "$LX06_MAINTAIN_PID" 2>/dev/null | tr -d ' \r\n')
+  case "$_mp" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$_mp" 2>/dev/null || return 1
+  # PID-reuse guard: a dead maintain whose pid was recycled must not
+  # block a fresh start, and stop must not kill an innocent process.
+  if [ -r "/proc/$_mp/cmdline" ]; then
+    { tr '\0' ' ' < "/proc/$_mp/cmdline"; } 2>/dev/null | grep -q 'hotupdate' || return 1
+  fi
+  printf '%s' "$_mp"
+}
+
+# Pre-maintain firmware ran clock/wifi loops as S11hotupdate
+# subshells with no pidfile. When this code first starts mid-run
+# (hot-update apply on a 6.9 device), those loops must die or they
+# fight maintain (old frpc heal ignores inhibit/autostart).
+_maintain_kill_stale() {
+  if [ -f /tmp/wifi_guard.pid ]; then
+    _ks_pid=$(cat /tmp/wifi_guard.pid 2>/dev/null | tr -d ' \r\n')
+    case "$_ks_pid" in ''|*[!0-9]*) ;; *) kill "$_ks_pid" 2>/dev/null ;; esac
+    rm -f /tmp/wifi_guard.pid 2>/dev/null
+  fi
+  for _ks_p in /proc/[0-9]*/cmdline; do
+    _ks_pid=$(echo "$_ks_p" | cut -d/ -f3)
+    [ "$_ks_pid" = "$$" ] && continue
+    if { tr '\0' ' ' < "$_ks_p"; } 2>/dev/null | grep -q 'rc.d/S11hotupdate'; then
+      # At boot the only S11 process is this one ($$); any other is
+      # a stale loop from the previous firmware's start().
+      [ "$(_maintain_uptime)" -gt 300 ] && kill "$_ks_pid" 2>/dev/null
+    fi
+  done
+}
+
+start() {
+  mkdir -p /data/hotupdate "$LX06_WEBUI_DIR" 2>/dev/null
+  _clock_restore
+  _maintain_kill_stale
+  # Overlay mount exactly once per boot. A later `restart` (hot-update
+  # apply) must only cycle the maintain loop so new code runs; the
+  # overlay itself was already switched by hu_apply. Mid-run first
+  # start of this code (uptime > 300, no flag) is that same case.
+  if [ ! -f "$LX06_MAINTAIN_BOOTED" ]; then
+    if [ "$(_maintain_uptime)" -le 300 ]; then
+      if _hu_lib; then hu_boot_apply; fi
+    fi
+    : > "$LX06_MAINTAIN_BOOTED" 2>/dev/null
+  fi
+  if ! _maintain_pid >/dev/null; then
+    _maintain_loop >/dev/null 2>&1 &
+    echo $! > "$LX06_MAINTAIN_PID" 2>/dev/null
+  fi
+  return 0
+}
+
+boot() { start; }
+
+stop() {
+  if _mp=$(_maintain_pid); then
+    kill "$_mp" 2>/dev/null
+    # Wait (bounded) for the loop to actually exit: restart is
+    # stop+start, and a still-dying loop (trap deferred behind a
+    # foreground ping/wireless restart) would otherwise run beside
+    # its successor and could delete the successor's pidfile.
+    _ms_i=0
+    while [ "$_ms_i" -lt 5 ] && kill -0 "$_mp" 2>/dev/null; do
+      sleep 1; _ms_i=$((_ms_i + 1))
+    done
+  fi
+  rm -f "$LX06_MAINTAIN_PID" 2>/dev/null
+  return 0
+}
+
+maintain_status() {
+  echo "maintain_pid=$(_maintain_pid || echo none)"
+  echo "clock_floor=$(_maintain_floor) now=$(date +%s 2>/dev/null) clock_saved=$(cat "$LX06_WEBUI_DIR/clock_saved" 2>/dev/null)"
+  echo "wifi_guard=$(cat /tmp/wifi_guard.status 2>/dev/null)"
+  echo "frpc_wanted=$(_frpc_wanted) frpc_running=$(_frpc_running && echo 1 || echo 0)"
+  echo "ssh_disabled=$([ -f "$LX06_WEBUI_DIR/ssh_disabled" ] && echo 1 || echo 0) dropbear=$(ps 2>/dev/null | grep -q '[d]ropbear' && echo 1 || echo 0)"
+  echo "maintain=$(cat /tmp/maintain.status 2>/dev/null)"
+  echo "log_trim=$(cat "$LX06_TMP_DIR/log_trim.status" 2>/dev/null)"
+}
+
+log_trim() {
+  _log_trim_all
+  cat "$LX06_TMP_DIR/log_trim.status" 2>/dev/null
+}
+
+status()   { _hu_lib && hu_status_json; }
+rollback() { _hu_lib && hu_rollback; }
+apply()    { _hu_lib && hu_apply "$1"; }
+check()    { _hu_lib && hu_check_update; }

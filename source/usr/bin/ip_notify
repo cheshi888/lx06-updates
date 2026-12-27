@@ -1,0 +1,139 @@
+#!/bin/sh
+# ============================================================
+# LX06 v5q network IP announcer
+# - Triggered both by /bin/simple_dhcp.sh "bound" (--announce, immediate)
+#   and by the S98ip_notify daemon (poll + retry until TTS succeeds).
+# - Announces wlan0 IPv4 via stock XiaoAi TTS and optional Webhook.
+# - Config: /data/webui/net.conf  (managed from Web 网络 page)
+#   notify_tts=1 : enable voice announcement
+#   notify_boot=1: announce on boot / provisioning (default on)
+#   announce_web=1: include Web后台 address in the announcement (default on)
+#   web_port=80   : Web后台 port spoken when not 80
+# - v5q fix: v5o/v5p depended on hostapd absence + only 3 TTS tries (10s)
+#   and saved last_ip even on failure, so if the voice engine was not ready
+#   at provisioning time the IP was NEVER announced again. Now the daemon
+#   keeps retrying until a TTS "code":0 is received; only then is the IP
+#   recorded in /data/webui/ip_announced.
+# ============================================================
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+
+[ -f /usr/libexec/webui/net_lib.sh ] || exit 0
+. /usr/libexec/webui/net_lib.sh
+
+net_ensure_conf
+LAST_FILE="$NET_LAST_IP_FILE"
+DONE_FILE=/data/webui/ip_announced
+LOCK=/tmp/ip_notify_announce.lock
+
+# Real station IPv4: valid wlan0 address + default route present.
+# Excludes AP address 10.0.0.1 and link-local 169.254.x.x.
+real_ip() {
+  _ip=$(net_current_ip)
+  case "$_ip" in ''|0.0.0.0|10.0.0.1|169.254.*) return 1 ;; esac
+  ip route 2>/dev/null | grep -q '^default' || \
+    route -n 2>/dev/null | grep -q '^0\.0\.0\.0' || return 1
+  printf '%s' "$_ip"
+}
+
+save_last() {
+  printf '%s\n' "$1" > "$LAST_FILE.tmp.$$" 2>/dev/null && mv -f "$LAST_FILE.tmp.$$" "$LAST_FILE" 2>/dev/null
+}
+
+announce_ip() {
+  _ip="$1"
+  # flock, not touch: a killed announcer must not leave a stale lock
+  # that silences every future announcement until reboot, and two
+  # racers must not both pass a test-then-touch check.
+  exec 7>"$LOCK" 2>/dev/null || return 1
+  if ! flock -n 7 2>/dev/null; then exec 7>&-; return 1; fi
+  _ok=1
+  _mac=$(net_mac)
+  if [ "$(net_cfg notify_tts)" != "0" ]; then
+    # Make sure the voice service is up. Stale /tmp/audio_hold_* flags can remain
+    # after an abnormal shairport/snapclient exit (after_play_ends never ran),
+    # leaving mibrain_service stopped forever -> boot/provision IP TTS is dead.
+    # Clearing them here is safe: announcing IP happens at provisioning/boot,
+    # and an active stream session will simply re-apply audio_hold.
+    if [ -f /tmp/audio_hold_ap ] || [ -f /tmp/audio_hold_sc ]; then
+      /usr/bin/audio_release ap >/dev/null 2>&1
+      /usr/bin/audio_release sc >/dev/null 2>&1
+    fi
+    pidof mibrain_service >/dev/null 2>&1 || /etc/init.d/mibrain_service start >/dev/null 2>&1
+    _text=$(net_announce_text "$_ip" boot)
+    [ -n "$_text" ] || _text="已联网，IP地址是$(net_ip_words "$_ip")"
+    _payload="{\"text\":\"${_text}\",\"save\":0}"
+    _try=0
+    while [ "$_try" -lt 24 ]; do
+      _out=$(timeout -s KILL -t 12 ubus call mibrain text_to_speech "$_payload" 2>/dev/null | tr -d '\n\t\r ')
+      case "$_out" in
+        *'"code":0'*) _ok=0; break ;;
+      esac
+      _try=$((_try + 1))
+      sleep 5
+    done
+    logger -t ip_notify "tts ip=$_ip ok=$_ok tries=$_try" 2>/dev/null
+  else
+    _ok=0
+  fi
+  if [ "$_ok" = 0 ]; then
+    _wh=$(net_cfg webhook_url)
+    # re-check at send time: conf may predate the guard or DNS may
+    # have been rebound since the URL was saved
+    if [ -n "$_wh" ] && command -v url_guard >/dev/null 2>&1 && ! url_guard "$_wh"; then
+      logger -t ip_notify "webhook refused by SSRF guard" 2>/dev/null
+      _wh=""
+    fi
+    if [ -n "$_wh" ]; then
+      case "$_wh" in
+        *'{ip}'*|*'{mac}'*)
+          _url=$(printf '%s' "$_wh" | sed "s/{ip}/$_ip/g; s/{mac}/$_mac/g")
+          ( timeout -t 10 curl -fsS -m 8 "$_url" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+          ;;
+        *)
+          _now=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)
+          _body="{\"device\":\"LX06\",\"event\":\"ip\",\"ip\":\"$_ip\",\"mac\":\"$_mac\",\"time\":\"$_now\"}"
+          ( timeout -t 10 curl -fsS -m 8 -X POST -H 'Content-Type: application/json' -d "$_body" "$_wh" </dev/null >/dev/null 2>&1 & ) 2>/dev/null
+          ;;
+      esac
+      logger -t ip_notify "webhook sent for ip=$_ip" 2>/dev/null
+    fi
+    printf '%s\n' "$_ip" > "$DONE_FILE.tmp.$$" 2>/dev/null && mv -f "$DONE_FILE.tmp.$$" "$DONE_FILE" 2>/dev/null
+    save_last "$_ip"
+  fi
+  flock -u 7 2>/dev/null; exec 7>&-
+  return $_ok
+}
+
+# Immediate mode: called by simple_dhcp.sh bound event (non-blocking background)
+if [ "$1" = "--announce" ]; then
+  sleep 3
+  _ip=$(real_ip) || exit 0
+  _done=""
+  [ -f "$DONE_FILE" ] && _done=$(head -1 "$DONE_FILE" 2>/dev/null | tr -d '\r\n')
+  [ "$_ip" = "$_done" ] && exit 0
+  announce_ip "$_ip"
+  exit 0
+fi
+
+# Daemon mode: poll and retry until the current IP has been successfully announced
+sleep 12
+while true; do
+  _ip=$(real_ip)
+  if [ -n "$_ip" ]; then
+    _done=""
+    [ -f "$DONE_FILE" ] && _done=$(head -1 "$DONE_FILE" 2>/dev/null | tr -d '\r\n')
+    if [ "$_ip" != "$_done" ]; then
+      if [ "$(net_cfg notify_boot)" = "0" ] && [ ! -f /tmp/simple_dhcp_bounded ]; then
+        # boot announcement disabled: just record current IP, no TTS
+        printf '%s\n' "$_ip" > "$DONE_FILE.tmp.$$" 2>/dev/null && mv -f "$DONE_FILE.tmp.$$" "$DONE_FILE" 2>/dev/null
+        save_last "$_ip"
+      else
+        sleep 2
+        _ip2=$(real_ip)
+        [ "$_ip2" = "$_ip" ] && announce_ip "$_ip"
+      fi
+    fi
+  fi
+  sleep 4
+done

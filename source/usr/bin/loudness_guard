@@ -1,0 +1,192 @@
+#!/bin/sh
+# LX06 v6 loudness compensation guard (ISO 226 approximation).
+#
+# Convention (shared with tools/eq_gen.py):
+#   L3  = loudness LOW shelf  120 Hz, L10 = loudness HIGH shelf 8 kHz.
+#   taseq only writes whole 30-line files, so eq_gen pre-renders
+#   /usr/share/tas5805m/loudness/eq_<preset>_loud<atten>.txt for
+#   atten = 0/10/20/30/40 dB (extra low/high shelf +0/+0, +2/+1, +4/+2,
+#   +6/+3, +7/+3.5 dB). Loudness files share the preset's normalisation;
+#   extra gain is paid for by the softvol attenuation headroom.
+#   Only *_pro presets participate; other presets are left untouched.
+#
+# Default OFF: runs only while /data/webui/loudness_enabled exists.
+# While enabled this guard owns the EQ coefficients: tas_eq apply resets to
+# the base preset file, the guard re-applies the loudness step on next poll.
+# All coefficient writes hold the TAS I2C lock (tas_lock if present, else
+# flock on the shared /tmp/tas_i2c.lock, respecting TAS_LOCK_HELD re-entry).
+#
+# Ramp: on a step change, intermediate loudness files are written every
+# 50 ms (max 4 steps = 200 ms) so shelf gain slews instead of jumping.
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+DIR=/usr/share/tas5805m
+TOOL=/usr/bin/taseq
+CONF=/data/webui/tas_eq.conf
+ENABLE_FLAG=/data/webui/loudness_enabled
+LOCK_FILE=/tmp/tas_i2c.lock
+POLL=1
+
+log() { logger -t loudness_guard "$1" 2>/dev/null; }
+
+lock_acquire() {
+  LOCK_OWNED=0
+  [ "${TAS_LOCK_HELD:-0}" = "1" ] && return 0
+  if [ -f /usr/bin/tas_lock ]; then
+    # shellcheck disable=SC1091
+    . /usr/bin/tas_lock
+    if command -v tas_lock_acquire >/dev/null 2>&1; then
+      tas_lock_acquire && { TAS_LOCK_HELD=1; LOCK_OWNED=1; export TAS_LOCK_HELD; return 0; }
+      return 1
+    fi
+  fi
+  exec 9>"$LOCK_FILE" || return 1
+  # busybox flock has no -w: poll -n up to ~5s
+  _ln=0
+  while ! flock -n 9 2>/dev/null; do
+    _ln=$((_ln + 1)); [ "$_ln" -ge 50 ] && { exec 9>&-; return 1; }
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  TAS_LOCK_HELD=1; LOCK_OWNED=1; export TAS_LOCK_HELD
+  return 0
+}
+
+lock_release() {
+  [ "${LOCK_OWNED:-0}" = "1" ] || return 0
+  LOCK_OWNED=0
+  # never hold the I2C lock across poll cycles: it would block tas_eq/cron.
+  if command -v tas_lock_release >/dev/null 2>&1; then
+    tas_lock_release 2>/dev/null
+  fi
+  exec 9>&- 2>/dev/null
+  TAS_LOCK_HELD=0; export TAS_LOCK_HELD
+}
+
+# echo current preset name from tas_eq.conf (default stock)
+preset_get() {
+  _p=""
+  [ -f "$CONF" ] && _p=$(sed -n 's/^[[:space:]]*preset[[:space:]]*=[[:space:]]*\([A-Za-z0-9_-]*\)[[:space:]]*$/\1/p' "$CONF" | head -1)
+  printf '%s' "${_p:-stock}"
+}
+
+# echo softvol attenuation in dB (positive integer), empty on failure.
+# Prefer the [x.xx dB] field; fall back to percent over the -51..0 dB range.
+atten_get() {
+  _out=$(amixer -c 0 get mysoftvol 2>/dev/null) || return 1
+  _db=$(printf '%s' "$_out" | sed -n 's/.*\[\(-\?[0-9][0-9.]*\)dB\].*/\1/p' | head -1)
+  if [ -n "$_db" ]; then
+    awk -v d="$_db" 'BEGIN { a = -d; if (a < 0) a = 0; printf "%d", a + 0.5 }'
+    return 0
+  fi
+  _pct=$(printf '%s' "$_out" | sed -n 's/.*\[\([0-9][0-9]*\)%\].*/\1/p' | head -1)
+  [ -n "$_pct" ] || return 1
+  awk -v p="$_pct" 'BEGIN { printf "%d", 51 * (100 - p) / 100 + 0.5 }'
+}
+
+# attenuation -> loudness step (nearest table point)
+step_for() {
+  _a="$1"
+  if   [ "$_a" -lt 5 ];  then echo 0
+  elif [ "$_a" -lt 15 ]; then echo 10
+  elif [ "$_a" -lt 25 ]; then echo 20
+  elif [ "$_a" -lt 35 ]; then echo 30
+  else echo 40; fi
+}
+
+# 2 dB hysteresis around the 5/15/25/35 boundaries: volume hovering
+# on a boundary must not rewrite 30 coefficients every poll.
+step_hyst() { # atten last_step -> step
+  _raw=$(step_for "$1")
+  [ "$2" -lt 0 ] && { echo "$_raw"; return; }
+  if [ "$_raw" -gt "$2" ] && [ "$1" -lt $(($2 + 7)) ]; then echo "$2"; return; fi
+  if [ "$_raw" -lt "$2" ] && [ "$1" -ge $(($2 - 7)) ]; then echo "$2"; return; fi
+  echo "$_raw"
+}
+
+apply_file() { # $1 = coeff file; caller must hold the lock
+  [ -f "$1" ] || return 1
+  "$TOOL" write "$1" >/dev/null 2>&1 || return 1
+  "$TOOL" verify "$1" >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# ramp from step $2 to step $3 for preset $1, 50 ms per intermediate file
+ramp_apply() {
+  _preset="$1"; _from="$2"; _to="$3"
+  lock_acquire || { log "lock timeout, skip ramp $_preset $_from->$_to"; return 1; }
+  _cur="$_from"
+  while :; do
+    if [ "$_cur" -lt "$_to" ]; then _cur=$((_cur + 10));
+    elif [ "$_cur" -gt "$_to" ]; then _cur=$((_cur - 10)); fi
+    if ! apply_file "$DIR/loudness/eq_${_preset}_loud${_cur}.txt"; then
+      log "apply failed $_preset loud$_cur"
+      lock_release
+      return 1
+    fi
+    [ "$_cur" = "$_to" ] && break
+    sleep 0.05 2>/dev/null
+  done
+  lock_release
+  log "loudness $_preset step=$_to"
+  return 0
+}
+
+case "${1:-daemon}" in
+  once|daemon) ;;
+  status)
+    if [ -f "$ENABLE_FLAG" ]; then echo "enabled=1"; else echo "enabled=0"; fi
+    echo "preset=$(preset_get) atten=$(atten_get 2>/dev/null)"
+    exit 0 ;;
+  *) echo "usage: $0 {daemon|once|status}" >&2; exit 2 ;;
+esac
+
+LAST_PRESET=""
+LAST_STEP=-1
+FAILS=0
+while :; do
+  # a custom EQ owns the coefficients; do not overwrite it
+  if [ -f "$ENABLE_FLAG" ] && [ -x "$TOOL" ] && [ ! -s /data/webui/eq_custom_active ]; then
+    _preset=$(preset_get)
+    case "$_preset" in
+      stock_pro|bass_pro|vocal_pro|bright_pro|warm_pro)
+        _atten=$(atten_get)
+        if [ -n "$_atten" ]; then
+          _force=0
+          if [ "$_preset" != "$LAST_PRESET" ]; then
+            # preset changed under us: start ramp from base step 0 file
+            # state; hysteresis must be recomputed against the new
+            # preset's step, not the old preset's LAST_STEP
+            LAST_STEP=0
+            LAST_PRESET="$_preset"
+            _force=1
+          fi
+          # tas_eq apply (guard/DTS/boot restore) touched the chip:
+          # re-ramp to our hysteresis step even if nothing looks changed
+          if [ -f /tmp/loudness_reapply ]; then
+            rm -f /tmp/loudness_reapply 2>/dev/null
+            _force=1
+          fi
+          _step=$(step_hyst "$_atten" "$LAST_STEP")
+          if [ "$_step" != "$LAST_STEP" ] || [ "$_force" = "1" ]; then
+            if ramp_apply "$_preset" "$LAST_STEP" "$_step"; then
+              LAST_STEP="$_step"
+              FAILS=0
+            else
+              # do not hammer I2C/audible rewrites every poll on failure
+              FAILS=$((FAILS + 1))
+              [ "$FAILS" -ge 3 ] && sleep 5
+            fi
+          fi
+        fi
+        ;;
+      *)
+        LAST_PRESET=""; LAST_STEP=-1 ;;
+    esac
+  else
+    LAST_PRESET=""; LAST_STEP=-1
+  fi
+  [ "${1:-daemon}" = "once" ] && break
+  sleep "$POLL"
+done
