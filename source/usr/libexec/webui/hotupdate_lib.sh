@@ -101,7 +101,7 @@ HU_DEFAULT_BASE_VERSION="8.3"
 # 系统更新 page, never echoed back). Format:
 # {"version":"8.3.1","url":"https://api.github.com/repos/.../releases/assets/<id>","md5":"<pkg md5>"}
 # CHECK_URL in /data/hotupdate/config overrides this when non-empty.
-HU_DEFAULT_CHECK_URL="https://raw.githubusercontent.com/cheshi888/lx06-updates/main/latest.json"
+HU_DEFAULT_CHECK_URL="https://cdn.jsdelivr.net/gh/cheshi888/lx06-updates@main/latest.json"
 HU_MAX_FILES="${HU_MAX_FILES:-200}"
 HU_MAX_UNPACKED_KB="${HU_MAX_UNPACKED_KB:-32768}"
 
