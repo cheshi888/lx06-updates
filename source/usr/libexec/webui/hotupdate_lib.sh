@@ -972,18 +972,21 @@ _hu_fetch() { # <url> <dest>
     http://*|https://*)
       _hu_tok=$(hu_config_get GITHUB_TOKEN "")
       case "$1" in *github.com*|*githubusercontent.com*) ;; *) _hu_tok="" ;; esac
-      if [ -n "$_hu_tok" ] && command -v curl >/dev/null 2>&1; then
+      if command -v curl >/dev/null 2>&1; then
+        # curl first: raw.githubusercontent via wget stalls >30s on device
+        if [ -n "$_hu_tok" ]; then
         # private repo: token via curl config file (not argv/ps), 600
         _hu_cfg="$HU_DATA/.curlrc.$$"
         ( umask 077; printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/octet-stream"\n' "$_hu_tok" > "$_hu_cfg" ) 2>/dev/null
         curl -sL -K "$_hu_cfg" --proto =https --proto-redir =https -m 120 -o "$2.tmp.$$" "$1" 2>/dev/null
         _hu_rc=$?; rm -f "$_hu_cfg" 2>/dev/null
         [ "$_hu_rc" = "0" ] && mv -f "$2.tmp.$$" "$2" 2>/dev/null
+        else
+          curl -sL --proto =http,https --proto-redir =http,https -m 120 -o "$2.tmp.$$" "$1" 2>/dev/null \
+            && mv -f "$2.tmp.$$" "$2" 2>/dev/null
+        fi
       elif command -v wget >/dev/null 2>&1; then
         wget -q -T 30 -O "$2.tmp.$$" "$1" 2>/dev/null \
-          && mv -f "$2.tmp.$$" "$2" 2>/dev/null
-      elif command -v curl >/dev/null 2>&1; then
-        curl -sL --proto =http,https --proto-redir =http,https -m 120 -o "$2.tmp.$$" "$1" 2>/dev/null \
           && mv -f "$2.tmp.$$" "$2" 2>/dev/null
       else
         return 1

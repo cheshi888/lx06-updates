@@ -1771,7 +1771,7 @@ parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(obj[k] == null ? "" 
 });
 return parts.join("&");
 }
-var PAGE_VER = "8.3.1";
+var PAGE_VER = "8.3.2";
 var _loginConfirming = false;
 function authStatusOnce() {
 var ctrl = null, timer = null;
@@ -4500,7 +4500,7 @@ var F2_DEFS = [
   fields: [["vol_info","info 播报音量","pre:20:20% · 小声,40:40% · 默认,60:60%,80:80%,100:100% · 最大"],["vol_warn","warn 播报音量","pre:40:40%,60:60% · 默认,80:80%,100:100% · 最大"],["vol_alert","alert 播报音量","pre:60:60%,85:85% · 默认,100:100% · 最大（告警）"],["night_start","夜间开始","pre:21:21:00,22:22:00,23:23:00 · 默认,0:00:00"],["night_end","夜间结束","pre:6:06:00,7:07:00 · 默认,8:08:00,9:09:00"],["night_vol_cap","夜间音量上限","pre:0:0% · 夜间静音,10:10%,25:25% · 默认,40:40%,60:60%"],["ducking","压低背景音","bool"],["duck_level","播报时背景音保留","pre:0:0% · 背景静音,10:10%,30:30% · 默认,50:50%,100:100% · 不压低"]],
   actions: [["say","试播报"],["queue","队列"],["clear","清空队列"]] },
 { id: "thermostat", title: "恒温器（红外空调）", desc: "按 BLE 或手动温度，用红外场景开关空调（迟滞控制防抖）。",
-  fields: [["target_temp","目标温度","pre:16:16℃,18:18℃,20:20℃,22:22℃,24:24℃,25:25℃,26:26℃ · 默认（舒适节能）,27:27℃,28:28℃,30:30℃"],["hysteresis","迟滞（防频繁开关）","pre:0.5:0.5℃ · 灵敏,1:1℃ · 默认,1.5:1.5℃,2:2℃ · 更防抖,3:3℃"],["source","温度来源","sel:ble:BLE 传感器（自动）,manual:手动温度（下方填）"],["sensor_mac","传感器 MAC（BLE 来源时填）","text","例如 <mac>（留空自动找）"],["manual_temp","手动温度 ℃（手动来源时填）","num","例如 28.5"],["mode","模式","sel:cool:制冷（热了开空调）,heat:制热（冷了开空调）,auto:自动"],["ir_scene_cool","制冷红外场景","text","功能页场景名，如：空调制冷"],["ir_scene_heat","制热红外场景","text","功能页场景名，如：空调制热"],["ir_scene_off","关机红外场景","text","功能页场景名，如：空调关机"],["check_interval","检查间隔","pre:30:30 秒,60:1 分钟,120:2 分钟 · 默认,300:5 分钟,600:10 分钟"]],
+  fields: [["target_temp","目标温度","pre:16:16℃,18:18℃,20:20℃,22:22℃,24:24℃,25:25℃,26:26℃ · 默认（舒适节能）,27:27℃,28:28℃,30:30℃"],["hysteresis","迟滞（防频繁开关）","pre:0.5:0.5℃ · 灵敏,1:1℃ · 默认,1.5:1.5℃,2:2℃ · 更防抖,3:3℃"],["source","温度来源","sel:ble:BLE 传感器（自动）,manual:手动温度（下方填）"],["sensor_mac","传感器 MAC（BLE 来源时填）","text","例如 AA:BB:CC:DD:EE:FF（留空自动找）"],["manual_temp","手动温度 ℃（手动来源时填）","num","例如 28.5"],["mode","模式","sel:cool:制冷（热了开空调）,heat:制热（冷了开空调）,auto:自动"],["ir_scene_cool","制冷红外场景","text","功能页场景名，如：空调制冷"],["ir_scene_heat","制热红外场景","text","功能页场景名，如：空调制热"],["ir_scene_off","关机红外场景","text","功能页场景名，如：空调关机"],["check_interval","检查间隔","pre:30:30 秒,60:1 分钟,120:2 分钟 · 默认,300:5 分钟,600:10 分钟"]],
   actions: [["check","立即检查"],["set_manual_temp","用手动温度检查"]] },
 { id: "whitenoise", title: "白噪音助眠", desc: "粉红噪音/雨声/白噪音本地合成循环播放，可定时淡出停止。",
   fields: [["kind","类型","sel:pink:粉红噪音（柔和，推荐助眠）,rain:雨声,white:白噪音（遮噪最强）"],["volume","音量","pre:10:10% · 很轻,20:20%,30:30% · 默认,50:50%,70:70%,100:100% · 最大"],["timer_minutes","定时停止","pre:0:不限时（手动停）,15:15 分钟,30:30 分钟,60:1 小时,120:2 小时,480:8 小时（整夜）"],["fade_seconds","停止时淡出时长","pre:0:不淡出（直接停）,10:10 秒,30:30 秒 · 默认,60:1 分钟,120:2 分钟"]],
@@ -4515,10 +4515,10 @@ var F2_DEFS = [
   fields: [["work_minutes","专注时长","pre:15:15 分钟,25:25 分钟 · 默认（经典番茄）,30:30 分钟,45:45 分钟,60:1 小时"],["break_minutes","休息时长","pre:3:3 分钟,5:5 分钟 · 默认,10:10 分钟,15:15 分钟"],["cycles","循环次数","pre:1:1 轮,2:2 轮,4:4 轮 · 默认,6:6 轮,8:8 轮"],["led","LED 提醒","bool"],["voice","语音提醒","bool"]],
   actions: [["start","开始"],["stop","停止"],["status","状态"]] },
 { id: "ambled", title: "氛围灯", desc: "灯环颜色随温度/空气/播放状态变化（与 LED 灯效互斥）。",
-  fields: [["source","数据源","sel:temp:温度（冷暖变色）,air:空气质量,play:播放状态"],["sensor_mac","传感器 MAC（温度/空气时填）","text","例如 <mac>（留空自动找）"],["brightness","亮度","pre:20:20% · 暗,40:40%,60:60% · 默认,80:80%,100:100% · 最亮"],["interval","刷新间隔","pre:5:5 秒 · 灵敏,10:10 秒,30:30 秒 · 默认,60:1 分钟,300:5 分钟"]],
+  fields: [["source","数据源","sel:temp:温度（冷暖变色）,air:空气质量,play:播放状态"],["sensor_mac","传感器 MAC（温度/空气时填）","text","例如 AA:BB:CC:DD:EE:FF（留空自动找）"],["brightness","亮度","pre:20:20% · 暗,40:40%,60:60% · 默认,80:80%,100:100% · 最亮"],["interval","刷新间隔","pre:5:5 秒 · 灵敏,10:10 秒,30:30 秒 · 默认,60:1 分钟,300:5 分钟"]],
   actions: [["apply","应用"],["preview","预览颜色"],["off","关灯"]] },
 { id: "blefind", title: "蓝牙找物", desc: "扫描指定 MAC 的蓝牙设备，按信号强度语音播报远近。",
-  fields: [["mac","设备 MAC（开启/寻找时必填）","text","例如 <mac>"],["scan_seconds","扫描时长","pre:5:5 秒 · 快,10:10 秒 · 默认,20:20 秒 · 更准,30:30 秒,60:60 秒 · 最全"],["voice","语音播报远近","bool"]],
+  fields: [["mac","设备 MAC（开启/寻找时必填）","text","例如 AA:BB:CC:DD:EE:FF"],["scan_seconds","扫描时长","pre:5:5 秒 · 快,10:10 秒 · 默认,20:20 秒 · 更准,30:30 秒,60:60 秒 · 最全"],["voice","语音播报远近","bool"]],
   actions: [["locate","开始寻找"]] },
 { id: "linein", title: "AUX IN 采集", desc: "录制 AUX 输入到文件或 HTTP 推流（单客户端 WAV），有时长/空间上限。",
   fields: [["mode","模式","sel:file:录到文件,http:HTTP 推流（浏览器收听）"],["device","采集设备","text","default（默认，不用改）"],["http_port","HTTP 端口（推流时用）","pre:18080:18080 · 默认,8080:8080,8888:8888"],["max_minutes","最长采集时长","pre:10:10 分钟,30:30 分钟 · 默认,60:1 小时,120:2 小时,240:4 小时"],["max_mb","最大文件大小","pre:50:50 MB,100:100 MB,200:200 MB · 默认,500:500 MB,1024:1 GB"],["out_dir","输出目录（留空默认）","text","例如 /data/recordings，留空用默认目录"]],
@@ -4714,11 +4714,11 @@ var payload = f2Collect(feat);
 var macRe = /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/;
 function badField(key, msg) { toast(msg, "err"); focusField("f2-" + feat + "-" + key); }
 if (feat === "mqtt" && payload.enabled === "1" && !payload.broker) { badField("broker", "MQTT 已开启，必须填写 Broker 地址，例如 192.168.1.10"); return; }
-if (feat === "blefind" && payload.enabled === "1" && !payload.mac) { badField("mac", "蓝牙找物已开启，必须填写设备 MAC，例如 <mac>"); return; }
+if (feat === "blefind" && payload.enabled === "1" && !payload.mac) { badField("mac", "蓝牙找物已开启，必须填写设备 MAC，例如 AA:BB:CC:DD:EE:FF"); return; }
 var macKeys = ["mac", "sensor_mac"];
 for (var i = 0; i < macKeys.length; i++) {
 var mv = payload[macKeys[i]];
-if (mv && !macRe.test(mv)) { badField(macKeys[i], "MAC 格式不正确，应为 <mac>（六组十六进制，冒号分隔）"); return; }
+if (mv && !macRe.test(mv)) { badField(macKeys[i], "MAC 格式不正确，应为 AA:BB:CC:DD:EE:FF（六组十六进制，冒号分隔）"); return; }
 }
 if (feat === "thermostat" && payload.manual_temp && isNaN(Number(payload.manual_temp))) { badField("manual_temp", "手动温度必须是数字，例如 28.5"); return; }
 if (feat === "thermostat" && payload.source === "manual" && payload.enabled === "1" && !payload.manual_temp) { badField("manual_temp", "温度来源选了「手动温度」，必须填写手动温度，例如 28.5"); return; }
@@ -5039,7 +5039,7 @@ if (fxBad) return;
 var v = payload[f[0]];
 if (v == null || v === "") return;
 if (f[2] === "num" && isNaN(Number(v))) fxBad = [f[0], f[1] + "必须是数字，当前填写「" + v + "」"];
-else if (/(^|_)mac$/.test(f[0]) && !/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(v)) fxBad = [f[0], f[1] + "格式不正确，应为 <mac>"];
+else if (/(^|_)mac$/.test(f[0]) && !/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(v)) fxBad = [f[0], f[1] + "格式不正确，应为 AA:BB:CC:DD:EE:FF"];
 else if (/(^|_)(host|server|broker|gateway)$/.test(f[0]) && /\s/.test(v)) fxBad = [f[0], f[1] + "不能含空格，例如 192.168.1.10"];
 else if (/url/.test(f[0]) && !/^(https?:\/\/|file:\/\/|mqtts?:\/\/|ws:\/\/)/i.test(v)) fxBad = [f[0], f[1] + "须以 http://、https:// 或 file:// 开头"];
 });
