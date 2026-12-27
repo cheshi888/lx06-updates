@@ -1,6 +1,6 @@
 {
   "version": "8.3.3",
   "url": "https://github.com/cheshi888/lx06-updates/releases/download/v8.3.3/lx06_hotupdate_8.3.3.tar.gz",
-  "md5": "0adaab61e02408430c2db7de7872da89",
-  "notes": "OTA 检查地址改 jsDelivr 镜像+重试兜底"
+  "md5": "c22f06c7e62c56c244faac71e0e19378",
+  "notes": "OTA 检查走 GitHub API+重试镜像兜底"
 }

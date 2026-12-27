@@ -101,7 +101,7 @@ HU_DEFAULT_BASE_VERSION="8.3"
 # 系统更新 page, never echoed back). Format:
 # {"version":"8.3.1","url":"https://api.github.com/repos/.../releases/assets/<id>","md5":"<pkg md5>"}
 # CHECK_URL in /data/hotupdate/config overrides this when non-empty.
-HU_DEFAULT_CHECK_URL="https://cdn.jsdelivr.net/gh/cheshi888/lx06-updates@main/latest.json"
+HU_DEFAULT_CHECK_URL="https://api.github.com/repos/cheshi888/lx06-updates/contents/latest.json"
 HU_MAX_FILES="${HU_MAX_FILES:-200}"
 HU_MAX_UNPACKED_KB="${HU_MAX_UNPACKED_KB:-32768}"
 
@@ -982,8 +982,14 @@ _hu_fetch_once() { # <url> <dest>
         _hu_rc=$?; rm -f "$_hu_cfg" 2>/dev/null
         [ "$_hu_rc" = "0" ] && mv -f "$2.tmp.$$" "$2" 2>/dev/null
         else
-          curl -sL --proto =http,https --proto-redir =http,https --connect-timeout 10 -m 60 -o "$2.tmp.$$" "$1" 2>/dev/null \
-            && mv -f "$2.tmp.$$" "$2" 2>/dev/null
+          case "$1" in
+            *api.github.com*/contents/*)
+              curl -sL -H "Accept: application/vnd.github.raw+json" --proto =https --proto-redir =https --connect-timeout 10 -m 60 -o "$2.tmp.$$" "$1" 2>/dev/null \
+                && mv -f "$2.tmp.$$" "$2" 2>/dev/null ;;
+            *)
+              curl -sL --proto =http,https --proto-redir =http,https --connect-timeout 10 -m 60 -o "$2.tmp.$$" "$1" 2>/dev/null \
+                && mv -f "$2.tmp.$$" "$2" 2>/dev/null ;;
+          esac
         fi
       elif command -v wget >/dev/null 2>&1; then
         wget -q -T 30 -O "$2.tmp.$$" "$1" 2>/dev/null \
